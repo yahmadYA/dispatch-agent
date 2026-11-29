@@ -1,0 +1,11 @@
+# Only needed if you deploy with the Wrangler CLI (npx wrangler deploy) instead of the Cloudflare dashboard.
+# Set the key as a secret, never here:  npx wrangler secret put ANTHROPIC_API_KEY
+name = "dispatch-agent-proxy"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# Replace with your GitHub Pages origin (no path, no trailing slash). Keep localhost for local testing.
+ALLOWED_ORIGINS = "https://YOUR-GITHUB-USERNAME.github.io,http://localhost:8000"
+ALLOWED_MODELS = "claude-sonnet-5-5"
+MAX_TOKENS_CAP = "4096"

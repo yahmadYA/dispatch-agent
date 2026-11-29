@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Field Service Dispatch</title>
+    <meta name="description" content="Field service dispatch with a Claude-powered triage agent.">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232459e0'/%3E%3Cpath d='M9 17l5 5 9-11' stroke='white' stroke-width='3.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<div class="app">
+    <header class="appbar">
+        <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+                <svg viewBox="0 0 16 16"><path d="M3 8.5l3 3 7-7.5" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+            <span>Field Service Dispatch</span>
+            <span class="brand-view" id="viewName">Customer</span>
+        </div>
+
+        <nav class="menubar" aria-label="Menu">
+            <div class="menu">
+                <button class="menu-btn" type="button" aria-haspopup="true" aria-expanded="false">View</button>
+                <div class="menu-list" role="menu">
+                    <button class="menu-item" role="menuitem" id="menuCustomer" type="button"><span class="check"></span>Customer view</button>
+                    <button class="menu-item" role="menuitem" id="menuRep" type="button"><span class="check"></span>Support rep view (password)...</button>
+                </div>
+            </div>
+            <div class="menu" id="adminMenu" hidden>
+                <button class="menu-btn" type="button" aria-haspopup="true" aria-expanded="false">Admin</button>
+                <div class="menu-list" role="menu">
+                    <button class="menu-item" role="menuitem" id="menuConnection" type="button"><span class="check"></span>Agent connection...</button>
+                    <button class="menu-item" role="menuitem" id="menuAuditLog" type="button"><span class="check"></span>Download audit.log</button>
+                    <div class="menu-sep" role="separator"></div>
+                    <button class="menu-item danger" role="menuitem" id="menuReset" type="button"><span class="check"></span>Reset demo data...</button>
+                </div>
+            </div>
+        </nav>
+
+        <div class="spacer"></div>
+        <span class="agent-pill" id="agentStatus" role="status"></span>
+    </header>
+
+    <main>
+        <!-- ============================== Customer view ============================== -->
+        <section class="view customer-view" id="customerView" aria-label="Customer view">
+            <div class="card">
+                <div class="card-title">Submit a service request</div>
+                <div class="card-body">
+                    <form class="form-grid" id="requestForm" novalidate autocomplete="on">
+                        <label for="clientName">Name of client <span class="req">*</span></label>
+                        <input class="input medium" id="clientName" name="clientName" type="text" maxlength="100" autocomplete="organization">
+
+                        <label for="locationId">Location ID <span class="req">*</span></label>
+                        <input class="input medium" id="locationId" name="locationId" type="text" maxlength="40" autocomplete="off" spellcheck="false" list="locationList" placeholder="Type a location ID or city, e.g. STR-0101 or Denver">
+                        <datalist id="locationList"></datalist>
+
+                        <label for="description">Description of work request <span class="req">*</span></label>
+                        <textarea class="input" id="description" name="description" rows="5" maxlength="2000"></textarea>
+
+                        <span class="blank"></span>
+                        <div class="hint" id="locationHint"></div>
+
+                        <span class="blank"></span>
+                        <div><button class="btn primary" type="submit" id="submitBtn">Submit request</button></div>
+
+                        <span class="blank"></span>
+                        <div class="form-message" id="submitMessage" role="status" aria-live="polite"></div>
+                    </form>
+                </div>
+            </div>
+
+            <div class="card grow">
+                <div class="card-title">Your requests <span class="sub">(this browser)</span></div>
+                <div class="table-wrap">
+                    <table class="data" id="customerTable">
+                        <thead>
+                        <tr><th scope="col">Request ID</th><th scope="col">Location</th><th scope="col">Status</th><th scope="col">Technician</th><th scope="col">Latest update</th></tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                    <div class="empty" id="customerEmpty">Requests you submit will appear here.</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================== Support rep view ============================== -->
+        <section class="view rep-view" id="repView" aria-label="Support rep view" hidden>
+            <div class="tabs" role="tablist" aria-label="Support rep pages">
+                <button class="tab" role="tab" type="button" id="tabBtnRequests" aria-controls="tabRequests" aria-selected="true">Requests <span class="count" id="tabCountRequests" hidden></span></button>
+                <button class="tab" role="tab" type="button" id="tabBtnTechnicians" aria-controls="tabTechnicians" aria-selected="false">Technicians</button>
+                <button class="tab" role="tab" type="button" id="tabBtnInventory" aria-controls="tabInventory" aria-selected="false">Inventory <span class="count" id="tabCountInventory" hidden></span></button>
+            </div>
+
+            <!-- ---------- Requests ---------- -->
+            <div class="tab-panel" role="tabpanel" id="tabRequests" aria-labelledby="tabBtnRequests">
+            <div class="toolbar">
+                <label for="statusFilter">Status:
+                    <select class="input" id="statusFilter"><option value="">All statuses</option></select>
+                </label>
+                <label class="check-label"><input type="checkbox" id="auditOnly"> Needs audit only</label>
+                <span class="summary" id="repSummary"></span>
+            </div>
+
+            <div class="split vertical rep-split" id="repSplit">
+                <div class="pane top">
+                    <div class="card">
+                        <div class="table-wrap" tabindex="0" aria-label="Requests">
+                            <table class="data selectable" id="repTable">
+                                <thead></thead>
+                                <tbody></tbody>
+                            </table>
+                            <div class="empty" id="repEmpty" hidden></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="splitter" title="Drag to resize"></div>
+                <div class="pane bottom">
+                    <div class="split horizontal" id="repBottomSplit">
+                        <div class="pane">
+                            <div class="card">
+                                <div class="card-title">Selected request</div>
+                                <div class="details" id="details" aria-live="polite"></div>
+                                <div class="actions">
+                                    <button class="btn ok" type="button" id="approveBtn" disabled>Approve agent proposal</button>
+                                    <button class="btn" type="button" id="rejectBtn" disabled>Reject proposal</button>
+                                    <button class="btn primary" type="button" id="takeOverBtn" disabled>Take over / Dispatch...</button>
+                                    <span class="divider" aria-hidden="true"></span>
+                                    <select class="input" id="statusChoice" aria-label="New status" disabled></select>
+                                    <button class="btn" type="button" id="setStatusBtn" disabled>Set status</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="splitter" title="Drag to resize"></div>
+                        <div class="pane">
+                            <div class="card">
+                                <div class="card-title">Activity <span class="sub">(agent tool calls, dispatches, decisions)</span></div>
+                                <pre class="log" id="activity" tabindex="0" aria-label="Activity log"></pre>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            </div>
+
+            <!-- ---------- Technicians ---------- -->
+            <div class="tab-panel" role="tabpanel" id="tabTechnicians" aria-labelledby="tabBtnTechnicians" hidden>
+                <div class="toolbar">
+                    <input class="input search" id="techSearch" type="search" placeholder="Search name, city, ID, tool..." aria-label="Search technicians">
+                    <label for="techSpecialty">Specialty:
+                        <select class="input" id="techSpecialty"><option value="">All specialties</option></select>
+                    </label>
+                    <label for="techRegion">Region:
+                        <select class="input" id="techRegion"><option value="">All regions</option></select>
+                    </label>
+                    <label for="techAvailability">Availability:
+                        <select class="input" id="techAvailability">
+                            <option value="">Any</option>
+                            <option value="available">Available (no jobs)</option>
+                            <option value="busy">Has capacity (1-2 jobs)</option>
+                            <option value="full">Full (3 jobs)</option>
+                            <option value="p1">On a P1</option>
+                        </select>
+                    </label>
+                    <span class="summary" id="techSummary"></span>
+                    <span class="spacer"></span>
+                    <button class="btn small" type="button" id="techCsvBtn">Download technicians.csv</button>
+                </div>
+                <div class="master-detail">
+                    <div class="card">
+                        <div class="table-wrap" tabindex="0" aria-label="Technicians">
+                            <table class="data selectable" id="techTable"><thead></thead><tbody></tbody></table>
+                            <div class="empty" id="techEmpty" hidden>No technicians match the filters.</div>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">Selected technician</div>
+                        <div class="detail-body" id="techDetails"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ---------- Inventory ---------- -->
+            <div class="tab-panel" role="tabpanel" id="tabInventory" aria-labelledby="tabBtnInventory" hidden>
+                <div class="toolbar">
+                    <label for="invLocation">Stock location:
+                        <select class="input" id="invLocation"></select>
+                    </label>
+                    <input class="input search" id="invSearch" type="search" placeholder="Search SKU or part..." aria-label="Search parts">
+                    <label class="check-label"><input type="checkbox" id="invLowOnly"> Low stock only</label>
+                    <span class="summary" id="invSummary"></span>
+                    <span class="spacer"></span>
+                    <button class="btn small" type="button" id="invRestockBtn">Restock...</button>
+                    <button class="btn small" type="button" id="invTransferBtn">Transfer...</button>
+                    <button class="btn small" type="button" id="invAdjustBtn">Adjust count...</button>
+                </div>
+                <div class="master-detail">
+                    <div class="card">
+                        <div class="table-wrap" tabindex="0" aria-label="Stock">
+                            <table class="data" id="invTable"><thead></thead><tbody></tbody></table>
+                            <div class="empty" id="invEmpty" hidden>No parts match the filters.</div>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">Inventory history <span class="sub">(newest first)</span></div>
+                        <pre class="log inv" id="invHistory" tabindex="0" aria-label="Inventory history"></pre>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+</div>
+
+<!-- Plain scripts (no build step, no modules) so the site also runs by double-clicking index.html. -->
+<script src="js/config.js"></script>
+<script src="js/rules.js"></script>
+<script src="js/data/seed-data.js"></script>
+<script src="js/service.js"></script>
+<script src="js/auth.js"></script>
+<script src="js/tools.js"></script>
+<script src="js/agent.js"></script>
+<script src="js/ui/ui.js"></script>
+<script src="js/ui/voice.js"></script>
+<script src="js/ui/customer.js"></script>
+<script src="js/ui/rep.js"></script>
+<script src="js/ui/dispatch-dialog.js"></script>
+<script src="js/ui/technicians.js"></script>
+<script src="js/ui/inventory.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Dispatch Agent - Tests</title>
+    <link rel="stylesheet" href="css/styles.css">
+    <style>
+        body { overflow: auto; }
+        .wrap { max-width: 900px; margin: 28px auto; padding: 0 16px; }
+        h1 { font-size: 20px; margin: 0 0 4px; }
+        .lead { color: var(--text-2); margin: 0 0 16px; }
+        .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+        .bar .input { max-width: 260px; }
+        .totals { font-weight: 600; }
+        .totals.ok { color: var(--ok); } .totals.bad { color: var(--danger); }
+        .group { margin-bottom: 14px; }
+        .row { display: flex; gap: 10px; padding: 7px 16px; border-bottom: 1px solid var(--border); align-items: baseline; }
+        .row:last-child { border-bottom: 0; }
+        .mark { width: 18px; font-weight: 700; flex: none; }
+        .mark.ok { color: var(--ok); } .mark.bad { color: var(--danger); } .mark.skip { color: var(--text-3); }
+        .name { font-family: var(--mono); font-size: 13px; }
+        .err { color: var(--danger); font-size: 13px; margin-top: 2px; }
+        .skipnote { color: var(--text-3); font-size: 13px; }
+        .ms { margin-left: auto; color: var(--text-3); font-size: 12px; flex: none; }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <h1>Dispatch Agent tests</h1>
+    <p class="lead">The JUnit tests from the Java project, ported to the browser, plus agent-loop tests with a fake Claude. No API key needed.</p>
+    <div class="bar">
+        <input class="input" id="pw" type="password" placeholder="Rep password (optional)" aria-label="Current rep password (optional)">
+        <button class="btn primary" id="run" type="button">Run tests</button>
+        <span class="totals" id="totals" role="status"></span>
+    </div>
+    <div id="out"></div>
+</div>
+
+<script src="js/config.js"></script>
+<script src="js/rules.js"></script>
+<script src="js/data/seed-data.js"></script>
+<script src="js/service.js"></script>
+<script src="js/auth.js"></script>
+<script src="js/tools.js"></script>
+<script src="js/agent.js"></script>
+<script src="js/ui/voice.js"></script>
+<script src="js/tests.js"></script>
+<script>
+    (function () {
+        const out = document.getElementById("out");
+        const totals = document.getElementById("totals");
+        const btn = document.getElementById("run");
+        const mk = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+
+        async function run() {
+            btn.disabled = true;
+            totals.className = "totals";
+            totals.textContent = "Running " + window.DispatchTests.count() + " tests...";
+            out.textContent = "";
+            const results = await window.DispatchTests.runAll({ repPassword: document.getElementById("pw").value });
+            window.__testResults = results;
+            const groups = {};
+            for (const r of results) (groups[r.group] = groups[r.group] || []).push(r);
+            for (const [g, rs] of Object.entries(groups)) {
+                const card = mk("div", "card group");
+                card.append(mk("div", "card-title", g));
+                for (const r of rs) {
+                    const row = mk("div", "row");
+                    const skipped = r.ok && r.note;
+                    row.append(mk("span", "mark " + (skipped ? "skip" : r.ok ? "ok" : "bad"), skipped ? "-" : r.ok ? "✓" : "✗"));
+                    const body = mk("div");
+                    body.append(mk("div", "name", r.name));
+                    if (!r.ok) body.append(mk("div", "err", r.error));
+                    if (skipped) body.append(mk("div", "skipnote", r.note));
+                    row.append(body, mk("span", "ms", r.ms.toFixed(0) + " ms"));
+                    card.append(row);
+                }
+                out.append(card);
+            }
+            const failed = results.filter((r) => !r.ok).length;
+            const skipped = results.filter((r) => r.ok && r.note).length;
+            totals.className = "totals " + (failed ? "bad" : "ok");
+            totals.textContent = (results.length - failed - skipped) + " passed, " + failed + " failed" + (skipped ? ", " + skipped + " skipped" : "");
+            btn.disabled = false;
+        }
+        btn.addEventListener("click", run);
+        run();
+    })();
+</script>
+</body>
+</html>
