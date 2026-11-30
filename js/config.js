@@ -10,7 +10,7 @@ window.DISPATCH_CONFIG = {
     SUPABASE_PUBLISHABLE_KEY: "sb_publishable_FelfYPZCjUKigxVd_SowGg_zu4uoq8g",
 
     // The address of your deployed Cloudflare Worker, e.g. "https://dispatch-api.your-name.workers.dev"
-    API_URL: "dispatch-api.yustuff98.workers.dev",
+    API_URL: "https://dispatch-api.yustuff98.workers.dev",
 
     // Which sign-in buttons to show: "google", "azure" (Microsoft), or both. Microsoft needs the Azure setup in README.md.
     SIGN_IN_PROVIDERS: ["google"],
