@@ -176,12 +176,12 @@
         }
 
         /** Runs action; on a rule problem shows it and keeps the dialog open. */
-        attempt(action) {
+        async attempt(action) {
             try {
-                action();
+                await action();
                 return true;
             } catch (ex) {
-                if (!(ex instanceof DA.DispatchError)) throw ex;
+                if (!(ex instanceof DA.DispatchError || ex instanceof DA.ApiError)) throw ex;
                 alert("Inventory", ex.message, "warning");
                 return false;
             }

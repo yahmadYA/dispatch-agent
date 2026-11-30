@@ -1,25 +1,19 @@
 /*
- * Site configuration. This is the only file you need to edit to connect the agent.
- *
- * Option A (recommended for anything other people use): deploy the Cloudflare Worker in /worker,
- *   then paste its URL below, e.g. "https://dispatch-agent-proxy.your-name.workers.dev".
- *   The API key stays secret inside the Worker.
- *
- * Option B (demos on your own computer): leave PROXY_URL empty. A support rep can paste an API key
- *   in Admin > Agent connection. It is saved only in that browser.
- *
- * If neither is set, the app still works: new requests go straight to the audit queue.
+ * Site configuration. Fill in these three values after setting up Supabase and the Worker (see README.md).
+ * None of them is secret: the publishable key is designed to be public. The secret keys live in the Worker.
  */
 window.DISPATCH_CONFIG = {
-    PROXY_URL: "",
+    // Supabase > Project Settings > API: the Project URL, e.g. "https://abcdefgh.supabase.co"
+    SUPABASE_URL: "https://hkhkutfuwqurvcwdufmn.supabase.co",
 
-    // Claude model the agent uses. If you use the Worker, keep this in its ALLOWED_MODELS list.
-    MODEL: "claude-sonnet-5-5",
+    // Supabase > Project Settings > API Keys: the "publishable" key (starts with sb_publishable_), NOT the secret key.
+    SUPABASE_PUBLISHABLE_KEY: "sb_publishable_FelfYPZCjUKigxVd_SowGg_zu4uoq8g",
 
-    // Hash of the support rep password. There is no built-in password: with this empty, nobody can open the
-    // rep view. To change the password, open hash.html, generate a hash for the new password, and paste the
-    // full value here. (Only the hash is stored, never the password.)
-    REP_PASSWORD_HASH: "pbkdf2-sha256$600000$b1585922e0401f21dbe3b411975c1c45$19f0d8f05293c7a71c8fb9fdfd388eb483e72c23978c384addabcc67c6ad1654",
+    // The address of your deployed Cloudflare Worker, e.g. "https://dispatch-api.your-name.workers.dev"
+    API_URL: "dispatch-api.yustuff98.workers.dev",
+
+    // Which sign-in buttons to show: "google", "azure" (Microsoft), or both. Microsoft needs the Azure setup in README.md.
+    SIGN_IN_PROVIDERS: ["google"],
 
     // Language for voice to text, e.g. "en-US", "es-US", "fr-FR". Leave empty to use the browser's language.
     VOICE_LANG: ""

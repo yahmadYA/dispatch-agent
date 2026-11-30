@@ -139,19 +139,6 @@
         });
     }
 
-    /** Password prompt; resolves with the text, or null if cancelled. */
-    async function promptPassword(title, label) {
-        const input = el("input", { class: "input", type: "password", autocomplete: "current-password", "aria-label": label });
-        const ok = await dialog({
-            title, content: [el("p", null, label), input],
-            buttons: [{ label: "Cancel", value: false }, { label: "OK", value: true, kind: "primary" }],
-            cancelValue: false
-        });
-        const v = input.value;
-        input.value = "";
-        return ok ? v : null;
-    }
-
     // ------------------------------------------------------------------ split panes
 
     /**
@@ -270,7 +257,7 @@
     }
 
     DA.ui = {
-        el, append, clear, when, dialog, alert, confirm, promptPassword, makeSplit, download, statusBadge, priorityBadge,
+        el, append, clear, when, dialog, alert, confirm, makeSplit, download, statusBadge, priorityBadge,
         duration, slaBadge, currentSlaBadge
     };
 })();

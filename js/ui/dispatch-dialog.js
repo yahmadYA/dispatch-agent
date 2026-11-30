@@ -171,7 +171,7 @@
                 { label: "Cancel", value: false },
                 {
                     label: "Dispatch", value: true, kind: "primary",
-                    onClick: () => {
+                    onClick: async () => {
                         if (!impact.value || !urgency.value) {
                             alert("Dispatch", "Choose the impact and the urgency first.", "warning");
                             return false;
@@ -181,14 +181,14 @@
                             return false;
                         }
                         try {
-                            service.repDispatch(request.id, {
+                            await service.repDispatch(request.id, {
                                 impact: impact.value, urgency: urgency.value, specialty: specialty.value || null,
                                 tools: tools.selected(), skills: skills.selected(), parts,
                                 technicianId: technician.value, note: note.value
                             });
                             return true;
                         } catch (ex) {
-                            if (!(ex instanceof DA.DispatchError)) throw ex;
+                            if (!(ex instanceof DA.DispatchError || ex instanceof DA.ApiError)) throw ex;
                             alert("Cannot dispatch", ex.message, "warning");
                             return false;
                         }

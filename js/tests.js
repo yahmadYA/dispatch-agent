@@ -1,5 +1,5 @@
 /*
- * Ported JUnit tests (DispatchPolicyTest, ToolExecutorTest, AuthServiceTest) updated for the ITSM priority
+ * Ported JUnit tests (DispatchPolicyTest, ToolExecutorTest) updated for the ITSM priority
  * model, plus tests for work limits, inventory, the generated data, and agent-loop tests with a fake Claude. No API key needed. Open tests.html to run them.
  */
 (function () {
@@ -591,48 +591,12 @@
         });
     }
 
-    // ================================================================== AuthServiceTest
-
-    {
-        const G = "AuthServiceTest";
-
-        test(G, "configHasAPasswordHash", async () => {
-            assertTrue(DA.AuthService.fromConfig(window.DISPATCH_CONFIG).isConfigured(),
-                "REP_PASSWORD_HASH in js/config.js must be set (generate one with hash.html)");
-        });
-
-        test(G, "noPasswordConfiguredFailsClosed", async () => {
-            const auth = DA.AuthService.fromConfig({});
-            assertFalse(auth.isConfigured());
-            assertFalse(await auth.verify(""));
-            assertFalse(await auth.verify("anything"));
-        });
-
-        test(G, "configuredPasswordWorksAndWrongOnesFail", async (ctx) => {
-            const pw = ctx.repPassword;
-            if (!pw) return "skipped (type the current rep password above to include this test)";
-            const auth = DA.AuthService.fromConfig(window.DISPATCH_CONFIG);
-            assertTrue(await auth.verify(pw), "the entered password should verify");
-            assertFalse(await auth.verify(pw.toLowerCase() === pw ? pw.toUpperCase() : pw.toLowerCase()));
-            assertFalse(await auth.verify(""));
-        });
-
-        test(G, "hashRoundTripUsesAFreshSalt", async () => {
-            const h1 = await DA.AuthService.hash("correct horse");
-            const h2 = await DA.AuthService.hash("correct horse");
-            assertFalse(h1 === h2);
-            assertTrue(await new DA.AuthService(h1).verify("correct horse"));
-            assertFalse(await new DA.AuthService(h1).verify("wrong"));
-            assertFalse(await new DA.AuthService("garbage").verify("x"));
-        });
-    }
-
     // ================================================================== Agent loop (fake Claude)
 
     {
         const G = "DispatchAgent (fake Claude)";
 
-        /** A stand-in for AgentClient that replays scripted responses and records requests. */
+        /** A stand-in for the Anthropic client that replays scripted responses and records requests. */
         const fakeClient = (script) => {
             const sent = [];
             return {
@@ -659,12 +623,9 @@
                 toolUse("tu3", "dispatch_request", { requestId: id, impact: "LOW", urgency: "MEDIUM", requiredSpecialty: "NETWORKING", requiredTools: [], technicianId: "T-01", rationale: "single device" }),
                 final("Dispatched T-01 at P3.")
             ]);
-            const coordinator = new DA.TriageCoordinator(svc, () => {
-                const a = new DA.DispatchAgent(client, new DA.ToolExecutor(svc, null), "claude-sonnet-5-5");
-                a.setActivityListener((l) => svc.logActivity(l));
-                return a;
-            });
-            await coordinator.triage(id);
+            const agent = new DA.DispatchAgent(client, new DA.ToolExecutor(svc, null), "claude-sonnet-5-5");
+            agent.setActivityListener((l) => svc.logActivity(l));
+            await agent.run("Triage and dispatch service request " + id + ".");
             const r = svc.getRequest(id);
             assertEquals(Status.IN_PROGRESS, r.status);
             assertEquals(3, r.priority);
@@ -681,35 +642,6 @@
             assertTrue(svc.activity().some((l) => l.includes("[step 1] get_request")));
         });
 
-        test(G, "noConnectionSendsStraightToAudit", async () => {
-            const svc = newService();
-            const id = svc.submit("Acme Co", "STR-0101", "Printer jam").id;
-            await new DA.TriageCoordinator(svc, () => null).triage(id);
-            const r = svc.getRequest(id);
-            assertTrue(r.needsAudit);
-            assertTrue(r.auditReason.includes("unavailable"));
-        });
-
-        test(G, "apiErrorSendsToAudit", async () => {
-            const svc = newService();
-            const id = svc.submit("Acme Co", "STR-0101", "Printer jam").id;
-            const client = fakeClient([new Error("API error 401: invalid x-api-key")]);
-            await new DA.TriageCoordinator(svc, () => new DA.DispatchAgent(client, new DA.ToolExecutor(svc, null), "m")).triage(id);
-            const r = svc.getRequest(id);
-            assertTrue(r.needsAudit);
-            assertTrue(r.auditReason.includes("Automatic triage failed: API error 401"));
-        });
-
-        test(G, "agentThatFinishesWithoutActingIsFlagged", async () => {
-            const svc = newService();
-            const id = svc.submit("Acme Co", "STR-0101", "Something").id;
-            const client = fakeClient([final("I am not sure what to do.")]);
-            await new DA.TriageCoordinator(svc, () => new DA.DispatchAgent(client, new DA.ToolExecutor(svc, null), "m")).triage(id);
-            const r = svc.getRequest(id);
-            assertTrue(r.needsAudit);
-            assertTrue(r.auditReason.includes("finished without dispatching"));
-        });
-
         test(G, "toolErrorsAreReportedToClaudeAsErrors", async () => {
             const svc = newService();
             const id = svc.submit("Acme Co", "STR-0101", "Network down for whole store").id;
@@ -718,7 +650,7 @@
                 toolUse("b", "send_to_audit_queue", { requestId: id, reason: "No eligible technician" }),
                 final("Sent to audit.")
             ]);
-            await new DA.TriageCoordinator(svc, () => new DA.DispatchAgent(client, new DA.ToolExecutor(svc, null), "m")).triage(id);
+            await new DA.DispatchAgent(client, new DA.ToolExecutor(svc, null), "m").run("Triage " + id);
             const firstResult = client.sent[1].messages[2].content[0];
             assertTrue(firstResult.is_error);
             assertTrue(firstResult.content.includes("lacks required specialty"));
@@ -824,6 +756,204 @@
             const r2 = V().locationIdFromSpeech("chicago", L);
             assertEquals("Chicago", r2.value);
             assertTrue(r2.note && r2.note.includes("STR-0101"), "lists the Chicago locations");
+        });
+    }
+
+    // ================================================================== Sign-in (Supabase Auth, no network)
+
+    {
+        const G = "Sign-in";
+        const CFG = { SUPABASE_URL: "https://abc.supabase.co/", SUPABASE_PUBLISHABLE_KEY: "sb_publishable_abcdefghij" };
+        const memStorage = () => {
+            const m = new Map();
+            return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+        };
+        const NOW = 1000000;
+        const makeEnv = (over) => {
+            const calls = { assigned: [], replaced: [], fetched: [] };
+            const env = {
+                storage: memStorage(),
+                location: { origin: "https://team.github.io", pathname: "/dispatch/", hash: "", search: "", assign: (u) => calls.assigned.push(u) },
+                history: { replaceState: (a, b, u) => calls.replaced.push(u) },
+                now: () => NOW,
+                fetch: async (url, init) => {
+                    calls.fetched.push({ url, init });
+                    return { ok: true, status: 200, json: async () => ({ access_token: "new-a", refresh_token: "new-r", expires_in: 3600 }) };
+                },
+                ...over
+            };
+            return { env, calls };
+        };
+
+        test(G, "needsAnHttpsProjectUrlAndAKey", () => {
+            assertFalse(new DA.Auth({}, makeEnv().env).isConfigured());
+            assertFalse(new DA.Auth({ SUPABASE_URL: "http://x", SUPABASE_PUBLISHABLE_KEY: "sb_publishable_abcdefghij" }, makeEnv().env).isConfigured());
+            assertTrue(new DA.Auth(CFG, makeEnv().env).isConfigured());
+        });
+
+        test(G, "googleAndMicrosoftSendYouToSupabaseAndBackToThisPage", () => {
+            const { env, calls } = makeEnv();
+            const auth = new DA.Auth(CFG, env);
+            auth.signIn("google");
+            assertEquals("https://abc.supabase.co/auth/v1/authorize?provider=google&redirect_to="
+                + encodeURIComponent("https://team.github.io/dispatch/"), calls.assigned[0]);
+            auth.signIn("azure");
+            assertTrue(calls.assigned[1].includes("provider=azure"));
+            assertTrue(calls.assigned[1].includes("scopes=email"), "Microsoft must be asked to share the email");
+            assertThrows2(() => auth.signIn("apple"));
+        });
+
+        test(G, "aFinishedSignInIsSavedAndTheAddressIsCleaned", async () => {
+            const { env, calls } = makeEnv();
+            env.location.hash = "#access_token=AAA&refresh_token=RRR&expires_in=3600&token_type=bearer&provider_token=zzz";
+            const auth = new DA.Auth(CFG, env);
+            const s = await auth.init();
+            assertEquals("AAA", s.access_token);
+            assertEquals(NOW + 3600, s.expires_at);
+            assertEquals("https://team.github.io/dispatch/", calls.replaced[0], "tokens must not stay in the address bar");
+            assertEquals("AAA", new DA.Auth(CFG, env).session.access_token, "kept for the next visit");
+            assertFalse(JSON.stringify(env.storage.getItem("dispatch-agent-session")).includes("zzz"), "the provider's own token is not kept");
+        });
+
+        test(G, "aCancelledSignInShowsAMessage", async () => {
+            const { env, calls } = makeEnv();
+            env.location.search = "?error=access_denied&error_description=User+cancelled+the+sign-in";
+            const auth = new DA.Auth(CFG, env);
+            assertNull(await auth.init());
+            assertTrue(auth.error.includes("User cancelled the sign-in"));
+            assertEquals(1, calls.replaced.length);
+        });
+
+        test(G, "aTokenFarFromExpiryIsUsedAsIs", async () => {
+            const { env, calls } = makeEnv();
+            env.storage.setItem("dispatch-agent-session", JSON.stringify({ access_token: "A", refresh_token: "R", expires_at: NOW + 600 }));
+            assertEquals("A", await new DA.Auth(CFG, env).accessToken());
+            assertEquals(0, calls.fetched.length);
+        });
+
+        test(G, "anExpiringTokenIsRefreshedOnceEvenForSimultaneousCallers", async () => {
+            const { env, calls } = makeEnv();
+            env.storage.setItem("dispatch-agent-session", JSON.stringify({ access_token: "A", refresh_token: "R", expires_at: NOW + 10 }));
+            const auth = new DA.Auth(CFG, env);
+            const [a, b] = await Promise.all([auth.accessToken(), auth.accessToken()]);
+            assertEquals("new-a", a);
+            assertEquals("new-a", b);
+            assertEquals(1, calls.fetched.length);
+            assertTrue(calls.fetched[0].url.endsWith("/auth/v1/token?grant_type=refresh_token"));
+            assertEquals("R", JSON.parse(calls.fetched[0].init.body).refresh_token);
+            assertEquals("sb_publishable_abcdefghij", calls.fetched[0].init.headers.apikey);
+            assertEquals("new-r", JSON.parse(env.storage.getItem("dispatch-agent-session")).refresh_token, "the new refresh token replaces the old one");
+        });
+
+        test(G, "aRefreshTheServerRefusesSignsYouOut", async () => {
+            const { env } = makeEnv({ fetch: async () => ({ ok: false, status: 400, json: async () => ({}) }) });
+            env.storage.setItem("dispatch-agent-session", JSON.stringify({ access_token: "A", refresh_token: "R", expires_at: NOW - 5 }));
+            const auth = new DA.Auth(CFG, env);
+            assertNull(await auth.accessToken());
+            assertNull(env.storage.getItem("dispatch-agent-session"));
+        });
+
+        test(G, "signOutForgetsTheSessionAndTellsSupabase", async () => {
+            const { env, calls } = makeEnv();
+            env.storage.setItem("dispatch-agent-session", JSON.stringify({ access_token: "A", refresh_token: "R", expires_at: NOW + 600 }));
+            const auth = new DA.Auth(CFG, env);
+            await auth.signOut();
+            assertNull(env.storage.getItem("dispatch-agent-session"));
+            assertTrue(calls.fetched[0].url.endsWith("/auth/v1/logout"));
+            assertEquals("Bearer A", calls.fetched[0].init.headers.authorization);
+            assertNull(await auth.accessToken());
+        });
+    }
+
+    function assertThrows2(fn) {
+        try { fn(); } catch (e) { return; }
+        fail("expected an exception");
+    }
+
+    // ================================================================== Talking to the server (RemoteService)
+
+    {
+        const G = "Remote service";
+        const fakeAuth = (tokens) => ({
+            tokens: [...tokens], refreshed: 0,
+            async accessToken() { return this.tokens[0] || null; },
+            async refresh() { this.refreshed++; this.tokens.shift(); return this.tokens[0] || null; }
+        });
+        const respond = (status, json) => async () => ({ status, json: async () => json });
+        const emptySnapshot = (version, extra) => ({
+            version, me: { id: "u1", email: "a@b.c", name: "A", role: "customer" }, agent: true,
+            state: { version: 2, locations: [{ id: "STR-0101" }], requests: [], technicians: [] }, ...extra
+        });
+
+        test(G, "sendsTheTokenAndTheOperation", async () => {
+            let seen;
+            const api = new DA.ApiClient("https://api.example/", fakeAuth(["tok"]), async (url, init) => { seen = { url, init }; return respond(200, { ok: true, x: 1 })(); });
+            const out = await api.call("submit", "A", "B", "C");
+            assertEquals(1, out.x);
+            assertEquals("Bearer tok", seen.init.headers.authorization);
+            assertEquals(JSON.stringify({ op: "submit", args: ["A", "B", "C"] }), seen.init.body);
+        });
+
+        test(G, "ruleProblemsBecomeDispatchErrorsAndOthersApiErrors", async () => {
+            const rule = new DA.ApiClient("https://x", fakeAuth(["t"]), respond(400, { ok: false, error: "Client name is required.", code: "rule" }));
+            try { await rule.call("submit"); fail("should throw"); } catch (e) { assertTrue(e instanceof DA.DispatchError); assertEquals("Client name is required.", e.message); }
+            const forb = new DA.ApiClient("https://x", fakeAuth(["t"]), respond(403, { ok: false, error: "No access.", code: "forbidden" }));
+            try { await forb.call("listUsers"); fail("should throw"); } catch (e) { assertTrue(e instanceof DA.ApiError); assertEquals("forbidden", e.code); }
+            const down = new DA.ApiClient("https://x", fakeAuth(["t"]), async () => { throw new TypeError("Failed to fetch"); });
+            try { await down.call("me"); fail("should throw"); } catch (e) { assertEquals("network", e.code); }
+        });
+
+        test(G, "anExpiredTokenIsRefreshedAndTheCallRetriedOnce", async () => {
+            const auth = fakeAuth(["old", "fresh"]);
+            const tokensSeen = [];
+            const api = new DA.ApiClient("https://x", auth, async (url, init) => {
+                tokensSeen.push(init.headers.authorization);
+                return tokensSeen.length === 1 ? respond(401, { ok: false, error: "Please sign in again.", code: "unauthenticated" })() : respond(200, { ok: true })();
+            });
+            await api.call("me");
+            assertEquals("Bearer old,Bearer fresh", tokensSeen.join(","));
+            assertEquals(1, auth.refreshed);
+            const gone = new DA.ApiClient("https://x", fakeAuth([]), respond(200, { ok: true }));
+            try { await gone.call("me"); fail("should throw"); } catch (e) { assertEquals("unauthenticated", e.code); }
+        });
+
+        test(G, "screensReadFromTheSnapshotLikeALocalService", async () => {
+            const calls = [];
+            const api = { async call(op, ...args) { calls.push([op, ...args]); return { ok: true, role: "customer", snapshot: emptySnapshot(5), result: { id: "REQ-1001" } }; } };
+            const svc = new DA.RemoteService(api);
+            let changes = 0;
+            svc.addChangeListener(() => changes++);
+            const r = await svc.submit("A", "STR-0101", "desc");
+            assertEquals("REQ-1001", r.id);
+            assertEquals("submit,A,STR-0101,desc", calls[0].join(","));
+            assertEquals(1, svc.locations().length);
+            assertTrue(changes >= 1, "screens are told to redraw");
+            assertTrue(svc.agent);
+        });
+
+        test(G, "anOlderSnapshotNeverReplacesANewerOne", () => {
+            const svc = new DA.RemoteService({});
+            svc.applySnapshot(emptySnapshot(9, { state: { requests: [{ id: "REQ-9" }], locations: [] } }));
+            svc.applySnapshot(emptySnapshot(7, { state: { requests: [], locations: [] } }));
+            assertEquals(1, svc.requests().length);
+        });
+
+        test(G, "customerRequestsAreTheOnesOwnedByTheSignedInUser", () => {
+            const svc = new DA.RemoteService({});
+            svc.applySnapshot(emptySnapshot(1, { state: { locations: [], requests: [{ id: "REQ-1", ownerId: "u1" }, { id: "REQ-2", ownerId: "u2" }, { id: "REQ-3", ownerId: "u1" }] } }));
+            assertEquals("REQ-1,REQ-3", svc.customerRequests().join(","));
+        });
+
+        test(G, "aChangedRoleIsReported", async () => {
+            let reported = null;
+            const roles = ["customer", "rep"];
+            const api = { async call() { return { ok: true, role: roles.shift(), unchanged: true }; } };
+            const svc = new DA.RemoteService(api);
+            svc.onRoleChange = (r) => { reported = r; };
+            await svc.load();
+            assertNull(reported);
+            await svc.refresh();
+            assertEquals("rep", reported);
         });
     }
 

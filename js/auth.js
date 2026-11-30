@@ -1,73 +1,175 @@
 /*
- * Password check for the support rep view. Only a salted PBKDF2 hash is kept, never the password.
- * Ported from AuthService.java; hashes are interchangeable with the Java version.
+ * Sign-in with Google or Microsoft through Supabase Auth (the "implicit" browser flow, no library needed).
  *
- * IMPORTANT: on a static website this only hides the rep screen. Anyone can read the page's code and
- * skip it. Once the app has a server or shared database, enforce roles on the server.
+ *   signIn("google" | "azure")  -> sends the browser to Supabase, which sends it to Google/Microsoft
+ *   init()                      -> on return, reads the tokens from the address, saves them, cleans the address
+ *   accessToken()               -> a valid token for the API; refreshes it shortly before it expires
+ *   signOut()
+ *
+ * The tokens live in this browser's localStorage. They only prove WHO you are; what you may do is decided
+ * by the server (see server/api.js), so editing anything here cannot give an account more access.
  */
 (function () {
     "use strict";
     const DA = (window.DA = window.DA || {});
 
-    const ALGORITHM = "pbkdf2-sha256";
-    const ITERATIONS = 600000;
+    const SESSION_KEY = "dispatch-agent-session";
+    const REFRESH_MARGIN_S = 60;
+    const PROVIDERS = { google: "Google", azure: "Microsoft" };
 
-    const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-
-    function fromHex(hex) {
-        if (!/^([0-9a-fA-F]{2})+$/.test(hex)) throw new Error("bad hex");
-        const out = new Uint8Array(hex.length / 2);
-        for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
-        return out;
-    }
-
-    async function derive(password, salt, iterations, bits) {
-        const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password),
-            "PBKDF2", false, ["deriveBits"]);
-        const buf = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, bits);
-        return new Uint8Array(buf);
-    }
-
-    class AuthService {
-        constructor(storedHash) {
-            this.stored = storedHash;
+    class Auth {
+        /**
+         * @param config  window.DISPATCH_CONFIG
+         * @param env     {storage, location, history, fetch, now} - injectable for tests
+         */
+        constructor(config, env = {}) {
+            this.url = String((config && config.SUPABASE_URL) || "").trim().replace(/\/+$/, "");
+            this.key = String((config && config.SUPABASE_PUBLISHABLE_KEY) || "").trim();
+            this.storage = env.storage !== undefined ? env.storage : safeStorage();
+            this.loc = env.location || window.location;
+            this.hist = env.history || window.history;
+            this.fetch = env.fetch || ((...a) => fetch(...a));
+            this.now = env.now || (() => Math.floor(Date.now() / 1000));
+            this.error = null;        // a message to show on the sign-in screen
+            this.refreshing = null;
+            this.session = this.readSession();
         }
 
-        /** Uses REP_PASSWORD_HASH from config.js. There is no built-in password: if it is empty, nobody can log in. */
-        static fromConfig(config) {
-            const h = config && typeof config.REP_PASSWORD_HASH === "string" ? config.REP_PASSWORD_HASH.trim() : "";
-            return new AuthService(h);
-        }
-
-        /** True when a well-formed hash is set, so a login attempt can succeed at all. */
         isConfigured() {
-            const parts = String(this.stored || "").split("$");
-            return parts.length === 4 && parts[0] === ALGORITHM;
+            return /^https:\/\/.+/.test(this.url) && this.key.length > 10;
         }
 
-        async verify(password) {
+        readSession() {
             try {
-                const parts = String(this.stored).split("$");
-                if (parts.length !== 4 || parts[0] !== ALGORITHM) return false;
-                const iterations = parseInt(parts[1], 10);
-                if (!(iterations > 0)) return false;
-                const salt = fromHex(parts[2]);
-                const expected = fromHex(parts[3]);
-                const actual = await derive(String(password), salt, iterations, expected.length * 8);
-                let diff = 0;   // constant-time comparison
-                for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ actual[i];
-                return diff === 0;
+                const s = JSON.parse(this.storage.getItem(SESSION_KEY));
+                return s && s.access_token && s.refresh_token ? s : null;
             } catch (e) {
-                return false;
+                return null;
             }
         }
 
-        static async hash(password) {
-            const salt = crypto.getRandomValues(new Uint8Array(16));
-            const hash = await derive(String(password), salt, ITERATIONS, 256);
-            return ALGORITHM + "$" + ITERATIONS + "$" + toHex(salt) + "$" + toHex(hash);
+        writeSession(s) {
+            this.session = s;
+            try {
+                if (s) this.storage.setItem(SESSION_KEY, JSON.stringify(s));
+                else this.storage.removeItem(SESSION_KEY);
+            } catch (e) {
+                console.warn("Could not save the sign-in in this browser.", e);
+            }
+        }
+
+        /** Where Supabase sends the browser back to: this page, without any query or hash. */
+        returnUrl() {
+            return this.loc.origin + this.loc.pathname;
+        }
+
+        providerLabel(p) {
+            return PROVIDERS[p] || p;
+        }
+
+        signIn(provider) {
+            if (!PROVIDERS[provider]) throw new Error("Unknown sign-in provider.");
+            let url = this.url + "/auth/v1/authorize?provider=" + encodeURIComponent(provider)
+                + "&redirect_to=" + encodeURIComponent(this.returnUrl());
+            if (provider === "azure") url += "&scopes=" + encodeURIComponent("email");   // Microsoft needs this to share the email
+            this.loc.assign(url);
+        }
+
+        /** Call once at startup. Picks up a sign-in that just finished, then returns the session or null. */
+        async init() {
+            const hash = new URLSearchParams((this.loc.hash || "").replace(/^#/, ""));
+            const query = new URLSearchParams((this.loc.search || "").replace(/^\?/, ""));
+            const err = hash.get("error_description") || query.get("error_description") || hash.get("error") || query.get("error");
+            const access = hash.get("access_token");
+            const refresh = hash.get("refresh_token");
+
+            if (err || access) this.cleanAddress();
+            if (err) {
+                this.error = "Sign-in did not finish: " + err.replace(/\+/g, " ");
+                return this.session;
+            }
+            if (access && refresh) {
+                const expiresIn = Number(hash.get("expires_in")) || 3600;
+                this.writeSession({
+                    access_token: access, refresh_token: refresh,
+                    expires_at: Number(hash.get("expires_at")) || this.now() + expiresIn
+                });
+            }
+            return this.session;
+        }
+
+        cleanAddress() {
+            try {
+                this.hist.replaceState(null, "", this.returnUrl());
+            } catch (e) { /* not important */ }
+        }
+
+        /** A token that is valid now, or null if the person must sign in again. */
+        async accessToken() {
+            const s = this.session || this.readSession();
+            if (!s) return null;
+            if (s.expires_at - this.now() > REFRESH_MARGIN_S) return s.access_token;
+            return this.refresh();
+        }
+
+        /** Gets a new token with the refresh token. Several callers at once share one request. */
+        refresh() {
+            if (this.refreshing) return this.refreshing;
+            const s = this.session || this.readSession();
+            if (!s) return Promise.resolve(null);
+            this.refreshing = (async () => {
+                try {
+                    const res = await this.fetch(this.url + "/auth/v1/token?grant_type=refresh_token", {
+                        method: "POST",
+                        headers: { apikey: this.key, "content-type": "application/json" },
+                        body: JSON.stringify({ refresh_token: s.refresh_token })
+                    });
+                    if (res.status === 400 || res.status === 401 || res.status === 403) {
+                        // Another tab may have refreshed already: use its tokens if they are newer.
+                        const other = this.readSession();
+                        if (other && other.refresh_token !== s.refresh_token) {
+                            this.session = other;
+                            return other.access_token;
+                        }
+                        this.writeSession(null);
+                        return null;
+                    }
+                    if (!res.ok) throw new Error("The sign-in service answered " + res.status + ".");
+                    const d = await res.json();
+                    this.writeSession({
+                        access_token: d.access_token, refresh_token: d.refresh_token,
+                        expires_at: d.expires_at || this.now() + (d.expires_in || 3600)
+                    });
+                    return d.access_token;
+                } finally {
+                    this.refreshing = null;
+                }
+            })();
+            return this.refreshing;
+        }
+
+        async signOut() {
+            const s = this.session || this.readSession();
+            this.writeSession(null);
+            if (!s) return;
+            try {
+                await this.fetch(this.url + "/auth/v1/logout", {
+                    method: "POST", headers: { apikey: this.key, authorization: "Bearer " + s.access_token }
+                });
+            } catch (e) { /* signed out here either way */ }
         }
     }
 
-    DA.AuthService = AuthService;
+    function safeStorage() {
+        try {
+            localStorage.setItem("dispatch-agent-probe", "1");
+            localStorage.removeItem("dispatch-agent-probe");
+            return localStorage;
+        } catch (e) {
+            const m = new Map();   // private mode: works until the page is closed
+            return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+        }
+    }
+
+    DA.Auth = Auth;
 })();

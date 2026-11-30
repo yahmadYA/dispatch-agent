@@ -1,11 +1,13 @@
-# Only needed if you deploy with the Wrangler CLI (npx wrangler deploy) instead of the Cloudflare dashboard.
-# Set the key as a secret, never here:  npx wrangler secret put ANTHROPIC_API_KEY
-name = "dispatch-agent-proxy"
+# Only needed if you deploy with the Wrangler CLI (npx wrangler deploy) instead of pasting worker.js into the dashboard.
+# Set secrets with:  npx wrangler secret put SUPABASE_SECRET_KEY   (and ANTHROPIC_API_KEY). Never put them here.
+name = "dispatch-api"
 main = "worker.js"
 compatibility_date = "2026-11-01"
 
 [vars]
-# Replace with your GitHub Pages origin (no path, no trailing slash). Keep localhost for local testing.
+SUPABASE_URL = "https://YOUR-PROJECT-REF.supabase.co"
+SUPABASE_PUBLISHABLE_KEY = "sb_publishable_..."
+# Your GitHub Pages origin (no path, no trailing slash). Keep localhost for local testing.
 ALLOWED_ORIGINS = "https://YOUR-GITHUB-USERNAME.github.io,http://localhost:8000"
-ALLOWED_MODELS = "claude-sonnet-5-5"
-MAX_TOKENS_CAP = "4096"
+BOOTSTRAP_ADMIN_EMAILS = "you@example.com"
+MODEL = "claude-sonnet-5-5"

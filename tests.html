@@ -30,7 +30,6 @@
     <h1>Dispatch Agent tests</h1>
     <p class="lead">The JUnit tests from the Java project, ported to the browser, plus agent-loop tests with a fake Claude. No API key needed.</p>
     <div class="bar">
-        <input class="input" id="pw" type="password" placeholder="Rep password (optional)" aria-label="Current rep password (optional)">
         <button class="btn primary" id="run" type="button">Run tests</button>
         <span class="totals" id="totals" role="status"></span>
     </div>
@@ -42,6 +41,7 @@
 <script src="js/data/seed-data.js"></script>
 <script src="js/service.js"></script>
 <script src="js/auth.js"></script>
+<script src="js/remote.js"></script>
 <script src="js/tools.js"></script>
 <script src="js/agent.js"></script>
 <script src="js/ui/voice.js"></script>
@@ -58,7 +58,7 @@
             totals.className = "totals";
             totals.textContent = "Running " + window.DispatchTests.count() + " tests...";
             out.textContent = "";
-            const results = await window.DispatchTests.runAll({ repPassword: document.getElementById("pw").value });
+            const results = await window.DispatchTests.runAll({});
             window.__testResults = results;
             const groups = {};
             for (const r of results) (groups[r.group] = groups[r.group] || []).push(r);

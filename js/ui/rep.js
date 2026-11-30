@@ -102,12 +102,12 @@
 
         // ------------------------------------------------------------------ actions
 
-        act(action, errorTitle) {
+        async act(action, errorTitle) {
             if (this.selectedId == null) return;
             try {
-                action();
+                await action();
             } catch (ex) {
-                if (!(ex instanceof DA.DispatchError)) throw ex;
+                if (!(ex instanceof DA.DispatchError || ex instanceof DA.ApiError)) throw ex;
                 alert(errorTitle, ex.message, "warning");
             }
             this.refresh(true);

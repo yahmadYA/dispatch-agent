@@ -5,10 +5,10 @@
     const { el, clear, alert, statusBadge } = DA.ui;
 
     class CustomerPanel {
-        constructor(root, service, coordinator) {
+        constructor(root, service) {
             this.root = root;
             this.service = service;
-            this.coordinator = coordinator;
+            this.submitBtn = root.querySelector("#submitBtn");
 
             this.clientName = root.querySelector("#clientName");
             this.locationId = root.querySelector("#locationId");
@@ -50,22 +50,30 @@
             this.refresh();
         }
 
-        onSubmit() {
+        async onSubmit() {
+            if (this.busy) return;
+            this.busy = true;
+            this.submitBtn.disabled = true;
+            this.message.textContent = "Submitting...";
             let r;
             try {
-                r = this.service.submit(this.clientName.value, this.locationId.value, this.description.value);
+                r = await this.service.submit(this.clientName.value, this.locationId.value, this.description.value);
             } catch (ex) {
+                this.message.textContent = "";
                 if (ex instanceof DA.DispatchError) {
                     alert("Please check your request", ex.message, "warning");
-                    return;
+                } else if (ex instanceof DA.ApiError) {
+                    alert("Could not submit your request", ex.message, "error");
+                } else {
+                    throw ex;
                 }
-                throw ex;
+                return;
+            } finally {
+                this.busy = false;
+                this.submitBtn.disabled = false;
             }
-            this.service.rememberCustomerRequest(r.id);
             this.description.value = "";
             this.message.textContent = "Submitted as " + r.id + ". Our system is reviewing it now.";
-            this.coordinator.triageAsync(r.id);
-            this.refresh();
         }
 
         refresh() {

@@ -9,28 +9,50 @@
     <link rel="stylesheet" href="css/styles.css">
 </head>
 <body>
-<div class="app">
+<section class="signin" id="signIn" aria-labelledby="signInTitle">
+    <div class="signin-card">
+        <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+                <svg viewBox="0 0 16 16"><path d="M3 8.5l3 3 7-7.5" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+            <span>Field Service Dispatch</span>
+        </div>
+        <h1 id="signInTitle">Sign in to continue</h1>
+        <p class="signin-lead" id="signInLead">Use your Google account. Your requests are saved to your account, so you see the same
+            thing on any computer.</p>
+        <div class="signin-error" id="signInError" role="alert" hidden></div>
+        <div class="signin-buttons" id="signInButtons">
+            <button class="provider-btn" type="button" id="signInGoogle"><span class="g-ring" aria-hidden="true"></span>Continue with Google</button>
+            <button class="provider-btn" type="button" id="signInMicrosoft"><span class="ms-squares" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Continue with Microsoft</button>
+        </div>
+        <div class="signin-setup" id="signInSetup" hidden></div>
+        <p class="signin-fine">We save your name, your email address and the service requests you submit. Support staff can see
+            submitted requests. Nothing else is collected.</p>
+    </div>
+</section>
+
+<div class="app" id="appRoot" hidden>
     <header class="appbar">
         <div class="brand">
             <span class="brand-mark" aria-hidden="true">
                 <svg viewBox="0 0 16 16"><path d="M3 8.5l3 3 7-7.5" stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </span>
             <span>Field Service Dispatch</span>
-            <span class="brand-view" id="viewName">Customer</span>
+            <span class="brand-view" id="viewName" hidden>Customer</span>
         </div>
 
-        <nav class="menubar" aria-label="Menu">
+        <nav class="menubar" id="menubar" aria-label="Menu" hidden>
             <div class="menu">
                 <button class="menu-btn" type="button" aria-haspopup="true" aria-expanded="false">View</button>
                 <div class="menu-list" role="menu">
                     <button class="menu-item" role="menuitem" id="menuCustomer" type="button"><span class="check"></span>Customer view</button>
-                    <button class="menu-item" role="menuitem" id="menuRep" type="button"><span class="check"></span>Support rep view (password)...</button>
+                    <button class="menu-item" role="menuitem" id="menuRep" type="button"><span class="check"></span>Support rep view</button>
                 </div>
             </div>
             <div class="menu" id="adminMenu" hidden>
                 <button class="menu-btn" type="button" aria-haspopup="true" aria-expanded="false">Admin</button>
                 <div class="menu-list" role="menu">
-                    <button class="menu-item" role="menuitem" id="menuConnection" type="button"><span class="check"></span>Agent connection...</button>
+                    <button class="menu-item" role="menuitem" id="menuUsers" type="button"><span class="check"></span>Users and roles...</button>
                     <button class="menu-item" role="menuitem" id="menuAuditLog" type="button"><span class="check"></span>Download audit.log</button>
                     <div class="menu-sep" role="separator"></div>
                     <button class="menu-item danger" role="menuitem" id="menuReset" type="button"><span class="check"></span>Reset demo data...</button>
@@ -40,6 +62,11 @@
 
         <div class="spacer"></div>
         <span class="agent-pill" id="agentStatus" role="status"></span>
+        <div class="user-chip" id="userChip" hidden>
+            <span class="user-name" id="userName"></span>
+            <span class="role-tag" id="userRole"></span>
+            <button class="btn small" type="button" id="signOutBtn">Sign out</button>
+        </div>
     </header>
 
     <main>
@@ -72,7 +99,7 @@
             </div>
 
             <div class="card grow">
-                <div class="card-title">Your requests <span class="sub">(this browser)</span></div>
+                <div class="card-title">Your requests <span class="sub">(on your account, from any computer)</span></div>
                 <div class="table-wrap">
                     <table class="data" id="customerTable">
                         <thead>
@@ -212,14 +239,13 @@
     </main>
 </div>
 
-<!-- Plain scripts (no build step, no modules) so the site also runs by double-clicking index.html. -->
+<!-- Plain scripts (no build step, no modules). The rules and the AI agent run on the server (see server/ and worker/);
+     the browser only shows what the server sends. -->
 <script src="js/config.js"></script>
 <script src="js/rules.js"></script>
-<script src="js/data/seed-data.js"></script>
 <script src="js/service.js"></script>
 <script src="js/auth.js"></script>
-<script src="js/tools.js"></script>
-<script src="js/agent.js"></script>
+<script src="js/remote.js"></script>
 <script src="js/ui/ui.js"></script>
 <script src="js/ui/voice.js"></script>
 <script src="js/ui/customer.js"></script>

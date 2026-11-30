@@ -13,7 +13,7 @@
     const { DispatchError, Vocabulary, ConstraintChecker, Itsm, Status } = DA;
 
     const MAX_ACTIVITY_LINES = 500;
-    const MAX_AUDIT_LINES = 2000;
+    const MAX_AUDIT_LINES = 500;
     const MAX_INVENTORY_LOG = 2000;
     const STATE_VERSION = 2;
 
@@ -75,7 +75,8 @@
             this.storage = options.storage || null;
             this.storageKey = options.storageKey || "dispatch-agent-state-v1";
             this.listeners = [];
-            this.state = this.loadState() || seedState();
+            // options.state lets a server hand in data it loaded from a database (no copy of the demo data is built).
+            this.state = options.state || this.loadState() || seedState();
         }
 
         // ------------------------------------------------------------------ persistence
@@ -212,12 +213,6 @@
             this.logLocked(id + " submitted by " + name + " for " + loc);
             this.commit();
             return clone(r);
-        }
-
-        /** Remembers which requests this browser's customer view submitted (Java kept this in the panel). */
-        rememberCustomerRequest(id) {
-            if (!this.state.customerRequests.includes(id)) this.state.customerRequests.push(id);
-            this.save();
         }
 
         customerRequests() {
@@ -580,7 +575,7 @@
             });
             for (const r of stuck) {
                 delete this.state.triaging[r.id];
-                this.sendToAudit(r.id, "Automatic triage was interrupted (the page was closed or reloaded). Needs manual handling.");
+                this.sendToAudit(r.id, "Automatic triage was interrupted before it finished. Needs manual handling.");
             }
             return stuck.map((r) => r.id);
         }
