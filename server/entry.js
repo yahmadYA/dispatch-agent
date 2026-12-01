@@ -11,6 +11,12 @@
  *   MODEL                     Text    optional, default claude-sonnet-5-5
  *   MAX_SUBMITS_PER_HOUR      Text    optional, per customer, default 10
  *   MAX_AGENT_RUNS_PER_HOUR   Text    optional, all users together, default 60
+ *   SITE_URL                  Text    the website's address, used in technician reply links
+ *                                     e.g. https://your-name.github.io/dispatch-agent
+ *   TECH_EMAIL                Text    every technician's email goes to this address (demo setup)
+ *   MAIL_RELAY_URL            Text    the Google Apps Script web app address (mail-relay/Code.gs)
+ *   MAIL_RELAY_SECRET         Secret  the shared password you put in that script
+ * Without the last two (or TECH_EMAIL) emails are not sent; they are recorded and shown to reps instead.
  */
 const DA = window.DA;
 
@@ -57,7 +63,8 @@ export default {
                 configured: {
                     supabaseUrl: !!env.SUPABASE_URL, publishableKey: !!env.SUPABASE_PUBLISHABLE_KEY,
                     secretKey: !!env.SUPABASE_SECRET_KEY, anthropicKey: !!env.ANTHROPIC_API_KEY,
-                    allowedOrigins: allowed.length, adminEmails: list(env.BOOTSTRAP_ADMIN_EMAILS).length
+                    allowedOrigins: allowed.length, adminEmails: list(env.BOOTSTRAP_ADMIN_EMAILS).length,
+                    siteUrl: !!env.SITE_URL, techEmail: !!env.TECH_EMAIL, mailRelay: !!(env.MAIL_RELAY_URL && env.MAIL_RELAY_SECRET)
                 }
             }, cors);
         }
@@ -71,14 +78,6 @@ export default {
         const store = new DA.SupabaseStore({
             url: env.SUPABASE_URL, publishableKey: env.SUPABASE_PUBLISHABLE_KEY, secretKey: env.SUPABASE_SECRET_KEY
         });
-
-        let user;
-        try {
-            user = await authenticate(request, store);
-        } catch (e) {
-            return reply(502, { ok: false, error: "Could not reach the sign-in service.", code: "upstream" }, cors);
-        }
-        if (!user) return reply(401, { ok: false, error: "Please sign in again.", code: "unauthenticated" }, cors);
 
         let body;
         try {
@@ -98,8 +97,26 @@ export default {
             model: (env.MODEL || "claude-sonnet-5-5").trim(),
             bootstrapAdmins: list(env.BOOTSTRAP_ADMIN_EMAILS),
             maxSubmitsPerHour: Number(env.MAX_SUBMITS_PER_HOUR) || 10,
-            maxAgentRunsPerHour: Number(env.MAX_AGENT_RUNS_PER_HOUR) || 60
+            maxAgentRunsPerHour: Number(env.MAX_AGENT_RUNS_PER_HOUR) || 60,
+            mailer: env.MAIL_RELAY_URL && env.MAIL_RELAY_SECRET ? new DA.AppsScriptMailer(env.MAIL_RELAY_URL, env.MAIL_RELAY_SECRET) : null,
+            techEmail: (env.TECH_EMAIL || "").trim(),
+            siteUrl: (env.SITE_URL || "").trim()
         });
+
+        if (api.isPublic(body.op)) {   // a technician's reply link: no account, the secret token is the proof
+            const out = await api.handlePublic(body);
+            if (out.background) ctx.waitUntil(out.background);
+            return reply(out.status, out.json, cors);
+        }
+
+        let user;
+        try {
+            user = await authenticate(request, store);
+        } catch (e) {
+            return reply(502, { ok: false, error: "Could not reach the sign-in service.", code: "upstream" }, cors);
+        }
+        if (!user) return reply(401, { ok: false, error: "Please sign in again.", code: "unauthenticated" }, cors);
+
         const out = await api.handle(user, body);
         if (out.background) ctx.waitUntil(out.background);   // the agent keeps working after the reply is sent
         return reply(out.status, out.json, cors);

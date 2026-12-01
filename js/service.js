@@ -10,12 +10,13 @@
 (function () {
     "use strict";
     const DA = (window.DA = window.DA || {});
-    const { DispatchError, Vocabulary, ConstraintChecker, Itsm, Status } = DA;
+    const { DispatchError, Vocabulary, ConstraintChecker, Itsm, Status, Offers } = DA;
 
     const MAX_ACTIVITY_LINES = 500;
     const MAX_AUDIT_LINES = 500;
     const MAX_INVENTORY_LOG = 2000;
-    const STATE_VERSION = 2;
+    const STATE_VERSION = 3;
+    const MAX_OUTBOX = 200;
 
     const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
 
@@ -38,8 +39,19 @@
             auditLog: [],         // one line per tool call (the old audit.log file)
             inventoryLog: [],     // one entry per stock movement
             customerRequests: [], // request IDs submitted from this browser's customer view
-            triaging: {}          // requestId -> last heartbeat (ms) while an agent run is active
+            triaging: {},         // requestId -> last heartbeat (ms) while an agent run is active
+            outbox: [],           // emails to technicians (see queueEmail)
+            mailCounter: 0
         };
+    }
+
+    /** Random hex token for a technician's reply link. Uses the platform's secure generator when there is one. */
+    function randomToken() {
+        const c = typeof crypto !== "undefined" && crypto.getRandomValues ? crypto : null;
+        const bytes = new Uint8Array(16);
+        if (c) c.getRandomValues(bytes);
+        else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);   // tests only
+        return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
     }
 
     function timeOfDay(date) {
@@ -77,6 +89,26 @@
             this.listeners = [];
             // options.state lets a server hand in data it loaded from a database (no copy of the demo data is built).
             this.state = options.state || this.loadState() || seedState();
+            this.clock = options.clock || (() => Date.now());
+            this.siteUrl = String(options.siteUrl || "").replace(/\/+$/, "");
+            this.canReassign = options.canReassign !== false;   // false when no agent is available to pick the next technician
+        }
+
+        /**
+         * Brings older saved data up to the current version (adds what is new). Returns the data, or null if it
+         * cannot be used. Sets data.migrated = true when it changed something so the caller can save it.
+         */
+        static migrate(data) {
+            if (!data || !Array.isArray(data.requests)) return null;
+            if (data.version === STATE_VERSION) return data;
+            if (data.version === 2) {   // v2 -> v3: technician offers and the outbox
+                data.version = STATE_VERSION;
+                data.outbox = data.outbox || [];
+                data.mailCounter = data.mailCounter || 0;
+                data.migrated = true;
+                return data;
+            }
+            return null;
         }
 
         // ------------------------------------------------------------------ persistence
@@ -86,9 +118,9 @@
             try {
                 const raw = this.storage.getItem(this.storageKey);
                 if (!raw) return null;
-                const s = JSON.parse(raw);
                 // Older saved data (version 1: 6 technicians, reversed priorities) is replaced by the new demo data.
-                if (!s || s.version !== STATE_VERSION || !Array.isArray(s.requests)) return null;
+                const s = BrowserDispatchService.migrate(JSON.parse(raw));
+                if (!s) return null;
                 const fresh = seedState();
                 for (const k of Object.keys(fresh)) if (s[k] === undefined) s[k] = fresh[k];
                 return s;
@@ -174,8 +206,10 @@
             let active = 0;
             let activeP1 = 0;
             for (const r of this.state.requests) {
-                if (r.status === Status.IN_PROGRESS && r.assignedTechnicianId === technicianId
-                    && r.id !== excludingRequestId) {
+                if (r.id === excludingRequestId) continue;
+                const working = r.status === Status.IN_PROGRESS && r.assignedTechnicianId === technicianId;
+                const offered = r.status === Status.AWAITING_TECHNICIAN && r.offer && r.offer.technicianId === technicianId;
+                if (working || offered) {   // a pending offer holds a place until the technician answers
                     active++;
                     if (r.priority === 1) activeP1++;
                 }
@@ -206,6 +240,7 @@
                 requiredSpecialty: null, requiredTools: [], requiredSkills: [],
                 requestedParts: [], reservedParts: [], partsStatus: null,
                 assignedTechnicianId: null, proposedTechnicianId: null,
+                offer: null, offerHistory: [], declinedTechnicianIds: [], scheduledStart: null,
                 dispatchNote: null, dispatchedBy: null, dispatchedAt: null, completedAt: null,
                 customerMessage: "Request received. We are reviewing it now."
             };
@@ -263,11 +298,13 @@
                         + "; this is expected, nothing more to do."
                 };
             } else {
-                const done = this.dispatchLocked(r, j, t, why, "Agent");
+                const offered = this.offerLocked(r, j, t, why);
+                const mins = Offers.TIMEOUT_MIN[j.priority];
                 outcome = {
-                    outcome: "DISPATCHED", request: clone(done),
-                    message: "Dispatched " + t.id + " " + t.name + " at " + Itsm.priorityName(j.priority) + "."
-                        + (done.reservedParts.length ? " Reserved parts: " + partsText(done.reservedParts) + "." : "")
+                    outcome: "OFFER_SENT", request: clone(offered),
+                    message: "Sent " + t.id + " " + t.name + " an email offer at " + Itsm.priorityName(j.priority)
+                        + ". They must confirm within " + (mins >= 60 ? mins / 60 + " hour" + (mins > 60 ? "s" : "") : mins + " minutes")
+                        + ". If they decline or do not answer, you will be asked to choose the next best technician. Nothing more to do now."
                 };
             }
             this.commit();
@@ -283,7 +320,10 @@
             if (r.needsAudit) {
                 return clone(r);   // already in the queue; nothing to do
             }
-            const result = this.replace(r, {
+            const wasAwaiting = r.status === Status.AWAITING_TECHNICIAN;
+            if (r.offer) this.cancelOfferLocked(r, "A support rep is handling this request now.");
+            const result = this.replace(this.requireRequest(requestId), {
+                ...(wasAwaiting ? { status: Status.NEW } : {}),
                 needsAudit: true,
                 auditReason: why,
                 customerMessage: "A support representative is reviewing your request and will follow up."
@@ -349,6 +389,9 @@
             let r = this.requireRequest(requestId);
             if (r.status === Status.COMPLETE) {
                 throw new DispatchError("Completed requests cannot be changed.");
+            }
+            if (r.status === Status.AWAITING_TECHNICIAN) {
+                throw new DispatchError("Waiting for a technician to confirm by email. Use Take over to dispatch someone yourself.");
             }
             const changes = { status };
             switch (status) {
@@ -549,6 +592,269 @@
             return clone(this.state.inventoryLog);
         }
 
+        // ------------------------------------------------------------------ technician offers (P2 and P3)
+
+        offeredCount(r) {
+            return (r.offerHistory || []).filter((h) => h.event === "offered").length;
+        }
+
+        /** Puts the request in "Confirming technician", records the offer and queues the email. */
+        offerLocked(r, j, t, why) {
+            if ((r.declinedTechnicianIds || []).includes(t.id)) {
+                throw new DispatchError(t.id + " " + t.name + " already declined or did not answer this request. Choose a different technician.");
+            }
+            if (this.offeredCount(r) >= Offers.MAX_OFFERS) {
+                throw new DispatchError("Three technicians have already been tried for this request. Call send_to_audit_queue so a support rep can take over.");
+            }
+            const now = this.clock();
+            const number = this.offeredCount(r) + 1;
+            const offer = {
+                technicianId: t.id,
+                token: randomToken(),
+                number,
+                sentAt: new Date(now).toISOString(),
+                expiresAt: new Date(now + Offers.timeoutMs(j.priority)).toISOString(),
+                proposedStart: new Date(Offers.proposedStart(now)).toISOString()
+            };
+            const updated = this.replace(r, {
+                ...this.priorityFields(r, j),
+                status: Status.AWAITING_TECHNICIAN,
+                requiredSpecialty: j.specialty,
+                requiredTools: j.tools,
+                requiredSkills: j.skills,
+                requestedParts: j.parts,
+                proposedTechnicianId: null,
+                needsAudit: false,
+                auditReason: null,
+                dispatchNote: why,
+                offer,
+                customerMessage: "We have chosen a technician and are waiting for their confirmation. We will update you shortly.",
+                offerHistory: [...(r.offerHistory || []), { at: offer.sentAt, event: "offered", technicianId: t.id }]
+            });
+            this.logLocked(r.id + " offered to " + t.id + " " + t.name + " by email (offer " + number + " of " + Offers.MAX_OFFERS
+                + "); answer due " + DA.Central.label(offer.expiresAt));
+            this.queueEmail({
+                kind: "offer", requestId: r.id, technicianId: t.id, subject: this.offerSubject(updated, t),
+                body: this.offerBody(updated, t, offer)
+            });
+            return updated;
+        }
+
+        locationLine(r) {
+            const loc = this.state.locations.find((l) => l.id === r.locationId);
+            return loc ? loc.name + ", " + DA.locationFullAddress(loc) : r.locationId;
+        }
+
+        replyUrl(r, offer) {
+            return (this.siteUrl || "(SITE_URL is not set)") + "/reply.html#" + r.id + "." + offer.token;
+        }
+
+        offerSubject(r, t) {
+            return "[Dispatch] " + r.id + " " + Itsm.priorityName(r.priority) + " - please confirm (" + t.name + ")";
+        }
+
+        offerBody(r, t, offer) {
+            const mins = Math.round((Date.parse(offer.expiresAt) - Date.parse(offer.sentAt)) / 60000);
+            const within = mins >= 60 ? mins / 60 + (mins === 60 ? " hour" : " hours") : mins + " minutes";
+            const desc = String(r.description || "").replace(/\s+/g, " ").trim();
+            const lines = [
+                "Hi " + t.name.split(" ")[0] + ",",
+                "",
+                "The dispatch agent picked you for a job. Please confirm whether you can take it.",
+                "",
+                "Request:    " + r.id + " (" + Itsm.priorityName(r.priority) + ")",
+                "Customer:   " + r.clientName,
+                "Location:   " + this.locationLine(r),
+                "Problem:    " + (desc.length > 400 ? desc.substring(0, 397) + "..." : desc),
+                "Needs:      " + r.requiredSpecialty + ((r.requiredTools || []).length ? "; tools: " + r.requiredTools.join(", ") : "")
+                    + ((r.requestedParts || []).length ? "; parts: " + partsText(r.requestedParts) : ""),
+                "",
+                "Proposed start: " + DA.Central.label(offer.proposedStart),
+                "",
+                "Reply by " + DA.Central.label(offer.expiresAt) + " (within " + within + "). On the reply page you can:",
+                "  - accept the proposed time,",
+                "  - pick a different start time (today or tomorrow, 7 AM to 6 PM Central), or",
+                "  - say you cannot take it. The agent will then offer the job to the next best technician.",
+                "",
+                "Reply here: " + this.replyUrl(r, offer),
+                "",
+                "If we do not hear from you by the deadline, the job goes to someone else.",
+                "",
+                "- Dispatch agent"
+            ];
+            return lines.join("\n");
+        }
+
+        /** Adds an email to the outbox. The server sends it (or marks it simulated) after saving. */
+        queueEmail(m) {
+            this.state.outbox = this.state.outbox || [];
+            this.state.mailCounter = (this.state.mailCounter || 0) + 1;
+            this.state.outbox.push({
+                id: "MAIL-" + this.state.mailCounter, at: new Date(this.clock()).toISOString(),
+                kind: m.kind, requestId: m.requestId, technicianId: m.technicianId,
+                subject: m.subject, body: m.body, status: "queued", error: null
+            });
+            while (this.state.outbox.length > MAX_OUTBOX) this.state.outbox.shift();
+        }
+
+        /** Marks queued emails as "sending" and returns them (so only one caller sends each). */
+        claimQueuedMail() {
+            const claimed = [];
+            for (const m of this.state.outbox || []) {
+                if (m.status === "queued") {
+                    m.status = "sending";
+                    claimed.push(clone(m));
+                }
+            }
+            return claimed;
+        }
+
+        /** @param results [{id, status: "sent"|"simulated"|"failed", error?}] */
+        finishMail(results) {
+            for (const res of results) {
+                const m = (this.state.outbox || []).find((x) => x.id === res.id);
+                if (m) {
+                    m.status = res.status;
+                    m.error = res.error || null;
+                }
+            }
+        }
+
+        /** An offer that is stopped before the technician answered (a rep took over). Tells the technician. */
+        cancelOfferLocked(r, why) {
+            const t = this.state.technicians.find((x) => x.id === r.offer.technicianId);
+            this.replace(r, {
+                offer: null,
+                offerHistory: [...(r.offerHistory || []), { at: new Date(this.clock()).toISOString(), event: "cancelled", technicianId: r.offer.technicianId }]
+            });
+            this.queueEmail({
+                kind: "cancelled", requestId: r.id, technicianId: r.offer.technicianId,
+                subject: "[Dispatch] " + r.id + " - offer cancelled",
+                body: "Hi " + (t ? t.name.split(" ")[0] : "there") + ",\n\n" + why + " You do not need to reply to the earlier email about " + r.id + ".\n\n- Dispatch agent"
+            });
+            this.logLocked(r.id + " offer to " + r.offer.technicianId + " cancelled: " + why);
+        }
+
+        /**
+         * The technician said no (or did not answer in time, or can no longer take it). The request goes back to New
+         * for the agent to choose the next best technician, or to the audit queue after three tries or with no agent.
+         * @returns {boolean} true when the agent should pick again
+         */
+        releaseOfferLocked(id, event, note) {
+            const r = this.requireRequest(id);
+            const offer = r.offer;
+            const t = this.state.technicians.find((x) => x.id === offer.technicianId);
+            const who = offer.technicianId + " " + (t ? t.name : "");
+            const text = event === "timeout" ? who + " did not answer in time"
+                : event === "unavailable" ? who + " could no longer take it" : who + " declined";
+            this.replace(r, {
+                status: Status.NEW,
+                offer: null,
+                declinedTechnicianIds: [...new Set([...(r.declinedTechnicianIds || []), offer.technicianId])],
+                offerHistory: [...(r.offerHistory || []), {
+                    at: new Date(this.clock()).toISOString(), event, technicianId: offer.technicianId,
+                    note: note ? String(note).substring(0, Offers.MAX_NOTE) : undefined
+                }],
+                customerMessage: "We are finding another technician for your request."
+            });
+            this.logLocked(r.id + " " + text + (note ? ": " + String(note).replace(/\s+/g, " ").substring(0, 120) : ""));
+            if (event === "timeout") {
+                this.queueEmail({
+                    kind: "expired", requestId: r.id, technicianId: offer.technicianId,
+                    subject: "[Dispatch] " + r.id + " - offer expired",
+                    body: "Hi " + (t ? t.name.split(" ")[0] : "there") + ",\n\nThe time to answer for " + r.id + " ran out, so the job was offered to someone else. No action needed.\n\n- Dispatch agent"
+                });
+            }
+            const fresh = this.requireRequest(id);
+            if (!this.canReassign || this.offeredCount(fresh) >= Offers.MAX_OFFERS) {
+                const tried = (fresh.offerHistory || []).filter((h) => h.event === "offered").length;
+                this.sendToAudit(id, !this.canReassign
+                    ? text + ", and the agent is not available to pick another technician."
+                    : tried + " technicians were tried and none confirmed (the last: " + text + "). Needs manual dispatch.");
+                return false;
+            }
+            this.markTriage(id);
+            return true;
+        }
+
+        /** Offers whose answer time has passed. @returns {{id, reassign}[]} */
+        expireOffers() {
+            const now = this.clock();
+            const out = [];
+            for (const r of [...this.state.requests]) {
+                if (r.status === Status.AWAITING_TECHNICIAN && r.offer && Date.parse(r.offer.expiresAt) <= now) {
+                    out.push({ id: r.id, reassign: this.releaseOfferLocked(r.id, "timeout") });
+                }
+            }
+            return out;
+        }
+
+        /** What the technician's reply page shows. Returns null when the link is not a live offer. */
+        offerForToken(requestId, token) {
+            const r = this.findRequest(String(requestId || ""));
+            if (!r || r.status !== Status.AWAITING_TECHNICIAN || !r.offer || typeof token !== "string"
+                || r.offer.token !== token || Date.parse(r.offer.expiresAt) <= this.clock()) return null;
+            return r;
+        }
+
+        /**
+         * The technician's answer.
+         * @param action "accept" (startAt required) or "decline"
+         * @returns {{result: "accepted"|"declined"|"unavailable", message, reassign}}
+         */
+        answerOffer(requestId, token, action, startAt, note) {
+            const r = this.offerForToken(requestId, token);
+            if (!r) throw new DispatchError("This link is no longer valid. The job may already have been answered, reassigned or expired.");
+            const t = this.requireTech(r.offer.technicianId);
+            const cleanNote = note == null ? "" : String(note).replace(CONTROL_CHARS, "").trim().substring(0, Offers.MAX_NOTE);
+            if (action === "decline") {
+                const reassign = this.releaseOfferLocked(r.id, "declined", cleanNote);
+                this.commit();
+                return { result: "declined", message: "Thanks. We will offer this job to someone else.", reassign };
+            }
+            if (action !== "accept") throw new DispatchError("Choose Accept or Decline.");
+
+            const want = Date.parse(startAt);
+            const slot = Offers.slots(Date.parse(r.offer.sentAt), this.clock()).find((ms) => ms === want);
+            if (!slot) {
+                throw new DispatchError("That start time is not available. Pick a time today or tomorrow between 7 AM and 6 PM Central that has not passed yet.");
+            }
+            const j = {
+                impact: r.impact, urgency: r.urgency, priority: r.priority, specialty: r.requiredSpecialty,
+                tools: r.requiredTools, skills: r.requiredSkills || [], parts: r.requestedParts || []
+            };
+            const violations = this.violationsFor(t, j, r.id);   // conditions may have changed since the offer
+            if (violations.length > 0) {
+                const reassign = this.releaseOfferLocked(r.id, "unavailable", violations.join("; "));
+                this.commit();
+                return {
+                    result: "unavailable", reassign,
+                    message: "Sorry, you can no longer take this job (" + violations.join("; ") + "). We will offer it to someone else."
+                };
+            }
+            const changed = slot !== Date.parse(r.offer.proposedStart);
+            const iso = new Date(slot).toISOString();
+            const history = [...(r.offerHistory || []), {
+                at: new Date(this.clock()).toISOString(), event: changed ? "accepted_new_time" : "accepted", technicianId: t.id,
+                startAt: iso, note: cleanNote || undefined
+            }];
+            const done = this.dispatchLocked(r, j, t, r.dispatchNote, "Technician confirmed by email", iso);
+            const late = Date.parse(done.resolveBy) < slot;
+            this.replace(done, { offerHistory: history });
+            this.logLocked(r.id + " " + t.id + " " + t.name + " confirmed for " + DA.Central.label(slot)
+                + (changed ? " (a different time than proposed)" : "")
+                + (late ? "; the start is after the resolve target, SLA at risk" : "")
+                + (cleanNote ? ". Note: " + cleanNote.substring(0, 120) : ""));
+            this.queueEmail({
+                kind: "confirmed", requestId: r.id, technicianId: t.id,
+                subject: "[Dispatch] " + r.id + " - confirmed for " + DA.Central.label(slot),
+                body: "Hi " + t.name.split(" ")[0] + ",\n\nYou are confirmed for " + r.id + " at " + this.locationLine(r) + ".\nStart: "
+                    + DA.Central.label(slot) + "\n\nThe customer has been told. Thank you.\n\n- Dispatch agent"
+            });
+            this.commit();
+            return { result: "accepted", reassign: false, message: "You are confirmed for " + DA.Central.label(slot) + ". Thank you." };
+        }
+
         // ------------------------------------------------------------------ triage bookkeeping
 
         /** Records that an agent run is working on a request (refreshed every step). */
@@ -642,9 +948,13 @@
             return { impact: j.impact, urgency: j.urgency, priority: j.priority, ...Itsm.deadlines(r.createdAt, j.priority) };
         }
 
-        dispatchLocked(r, j, t, note, by) {
+        dispatchLocked(r, j, t, note, by, scheduledStart) {
+            if (r.offer && r.offer.technicianId !== t.id) this.cancelOfferLocked(r, "A support rep assigned this request to someone else.");
+            r = this.requireRequest(r.id);
             const reserved = this.reservePartsLocked(r, t, j.parts);
             const d = this.replace(r, {
+                offer: null,
+                scheduledStart: scheduledStart || null,
                 ...this.priorityFields(r, j),
                 status: Status.IN_PROGRESS,
                 requiredSpecialty: j.specialty,
@@ -660,7 +970,9 @@
                 dispatchNote: note,
                 dispatchedBy: by,
                 dispatchedAt: r.dispatchedAt || new Date().toISOString(),   // the response SLA counts the first dispatch
-                customerMessage: "A technician (" + t.name + ") has been dispatched to your location."
+                customerMessage: scheduledStart
+                    ? "Technician " + t.name + " has confirmed and will start " + DA.Central.label(scheduledStart) + "."
+                    : "A technician (" + t.name + ") has been dispatched to your location."
             });
             this.logLocked(d.id + " dispatched to " + t.id + " " + t.name + " at " + Itsm.priorityName(j.priority) + " by " + by);
             return d;

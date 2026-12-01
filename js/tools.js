@@ -76,9 +76,11 @@
 
             tool("dispatch_request",
                 "Set impact and urgency and dispatch a technician. The system computes the priority with the ITSM "
-                + "matrix: P1 Critical (highest), P2 High, P3 Low (lowest). P2 and P3 are dispatched immediately "
-                + "and their parts are reserved. P1 is held for a support rep to approve (expected, not an error). "
-                + "Rejected if the technician is not eligible. Only use when the request is clear.",
+                + "matrix: P1 Critical (highest), P2 High, P3 Low (lowest). P2 and P3: the technician is sent an email "
+                + "offer and must confirm (or negotiate a start time today or tomorrow); if they decline or do not "
+                + "answer you will be asked again for the next best technician. P1 is held for a support rep to "
+                + "approve (expected, not an error). Rejected if the technician is not eligible or already declined "
+                + "this request. Only use when the request is clear.",
                 {
                     requestId: str("Request ID"),
                     impact,
@@ -191,6 +193,16 @@
                 submittedAt: r.createdAt,
                 status: r.status
             };
+            if (r.impact) {   // already classified earlier (a re-offer after a decline or time-out)
+                out.earlierClassification = {
+                    impact: r.impact, urgency: r.urgency, requiredSpecialty: r.requiredSpecialty,
+                    requiredTools: r.requiredTools, requiredSkills: r.requiredSkills, requestedParts: r.requestedParts
+                };
+            }
+            if ((r.declinedTechnicianIds || []).length) {
+                out.declinedOrNoAnswerTechnicianIds = r.declinedTechnicianIds;
+                out.note = "These technicians declined or did not answer. Do not offer the job to them again.";
+            }
             const loc = this.service.getLocation(r.locationId);
             out.locationFound = loc != null;
             if (loc != null) {
@@ -222,7 +234,8 @@
                     + "' is not in the location table. Send this request to the audit queue.");
             }
             const limit = Math.min(6, Math.max(1, asInt(input && input.limit, 3)));
-            const ranked = Matching.rank(this.service, loc, job, r.id).slice(0, limit);
+            const skip = new Set(r.declinedTechnicianIds || []);   // they already said no or did not answer
+            const ranked = Matching.rank(this.service, loc, job, r.id).filter((c) => !skip.has(c.technicianId)).slice(0, limit);
             return ToolResult.ok(JSON.stringify({
                 priority: job.priority,
                 priorityName: DA.Itsm.priorityName(job.priority),

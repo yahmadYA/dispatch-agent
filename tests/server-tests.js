@@ -310,16 +310,18 @@
             yes(s.store.state.data.triaging["REQ-1001"], "marked as being worked on");
             await out.background;
             const r = s.store.state.data.requests[0];
-            eq("IN_PROGRESS", r.status);
-            eq("T-01", r.assignedTechnicianId);
+            eq("AWAITING_TECHNICIAN", r.status, "P3: the technician has to confirm by email first");
+            eq(null, r.assignedTechnicianId);
+            eq("T-01", r.offer.technicianId);
             eq(3, r.priority);
             eq(undefined, s.store.state.data.triaging["REQ-1001"]);
             eq(4, claude.sent.length);
             yes(claude.sent[0].system.includes("untrusted text"));
             yes(s.store.state.data.auditLog.length === 3, "one audit line per tool call");
             const mine = (await s.call(ALICE, "me")).json.snapshot.state;
-            eq("T-01", mine.technicians[0].id);
-            yes(mine.requests[0].customerMessage.includes("dispatched"));
+            eq(0, mine.technicians.length, "the customer is not told who until they confirm");
+            yes(mine.requests[0].customerMessage.includes("waiting for their confirmation"));
+            eq(undefined, mine.requests[0].offer, "customers never get the offer or its token");
         });
 
         test(G, "aFailingAgentSendsTheRequestToTheAuditQueue", async () => {
@@ -367,7 +369,8 @@
             const before = (await s.call(REP, "me")).json.snapshot.state.stock["WH-MW"].LAPTOP;
             await s.call(ALICE, "submit", ...submitArgs);
             const d = s.store.state.data;
-            eq("IN_PROGRESS", d.requests[0].status, "the agent's dispatch was replayed on the newer state");
+            eq("AWAITING_TECHNICIAN", d.requests[0].status, "the agent's offer was replayed on the newer state");
+            eq(1, d.outbox.length, "one email, not two");
             eq(before + 7, d.stock["WH-MW"].LAPTOP, "the restock was kept");
             eq(undefined, d.triaging["REQ-1001"]);
             yes(d.activity.some((l) => l.includes("during the run") || l.includes("restock")));
@@ -492,6 +495,288 @@
             let msg = "";
             try { await bad.createMessage({}); } catch (e) { msg = e.message; }
             eq("API error 429: slow down", msg);
+        });
+    }
+
+
+    // ================================================================== technician offers by email
+
+    {
+        const G = "Technician offers";
+        const MINUTE = 60000;
+
+        /** An API with a controllable clock and a fake mail relay; request REQ-1001 is submitted and offered to T-01. */
+        async function offered(opts) {
+            const clock = { t: Date.now() };
+            const sent = [];
+            const mailer = { send: async (m) => { if (opts && opts.mailFails) throw new Error("relay down"); sent.push(m); } };
+            const script = opts && opts.script ? opts.script : dispatchScript("REQ-1001");
+            const claude = opts && opts.noAgent ? null : fakeClaude(script);
+            const s = setup({
+                claude, now: () => clock.t, siteUrl: "https://team.github.io/dispatch",
+                ...(opts && opts.simulate ? {} : { mailer, techEmail: "demo.tech@gmail.com" })
+            });
+            await withStaff(s);
+            await s.call(ALICE, "submit", ...submitArgs);
+            s.clock = clock; s.sent = sent; s.claude = claude;
+            s.req = () => s.store.state.data.requests.find((r) => r.id === "REQ-1001");
+            s.pub = async (op, ...args) => { const o = await s.api.handlePublic({ op, args }); if (o.background) await o.background; return o; };
+            return s;
+        }
+        /** A second agent run after a decline: look at the request, pick the given technician. */
+        const nextTech = (id, tech) => [
+            toolUse("n1", "get_request", { requestId: id }),
+            toolUse("n2", "find_candidate_technicians", { requestId: id, ...LOW_NET, limit: 6 }),
+            toolUse("n3", "dispatch_request", { requestId: id, ...LOW_NET, technicianId: tech, rationale: "next best" }),
+            final("Offered to " + tech + ".")
+        ];
+
+        test(G, "anOfferEmailIsSentThroughTheRelayToTheSharedDemoAddress", async () => {
+            const s = await offered();
+            eq(1, s.sent.length);
+            eq("demo.tech@gmail.com", s.sent[0].to);
+            yes(s.sent[0].subject.includes("REQ-1001") && s.sent[0].subject.includes("P3 Low"));
+            const link = /https:\/\/team\.github\.io\/dispatch\/reply\.html#REQ-1001\.([0-9a-f]{32})/.exec(s.sent[0].body);
+            yes(link, "the body has the reply link");
+            eq(s.req().offer.token, link[1]);
+            yes(s.sent[0].body.includes("Proposed start:") && /CST|CDT/.test(s.sent[0].body), "times are shown in Central time");
+            eq("sent", s.store.state.data.outbox[0].status);
+        });
+
+        test(G, "withoutARelayTheEmailIsRecordedAsSimulatedAndRepsCanReadIt", async () => {
+            const s = await offered({ simulate: true });
+            eq(0, s.sent.length);
+            eq("simulated", s.store.state.data.outbox[0].status);
+            const rep = (await s.call(REP, "me")).json.snapshot.state;
+            yes(rep.outbox[0].body.includes("reply.html#REQ-1001."));
+            eq(undefined, rep.requests[0].offer.token, "the token is only in the email");
+        });
+
+        test(G, "aFailedSendIsRecordedAndDoesNotLoseTheOffer", async () => {
+            const quiet = console.error; console.error = () => {};
+            try {
+                const s = await offered({ mailFails: true });
+                eq("failed", s.store.state.data.outbox[0].status);
+                yes(s.store.state.data.outbox[0].error.includes("relay down"));
+                eq("AWAITING_TECHNICIAN", s.req().status);
+            } finally { console.error = quiet; }
+        });
+
+        test(G, "theReplyPageShowsTheOfferOnlyForTheRightToken", async () => {
+            const s = await offered();
+            const ok1 = await s.pub("offerGet", "REQ-1001", s.req().offer.token);
+            eq(200, ok1.status);
+            eq("REQ-1001", ok1.json.offer.requestId);
+            yes(ok1.json.offer.slots.length >= 12 && ok1.json.offer.slots.length <= 21);
+            yes(ok1.json.offer.slots.some((x) => x.startAt === ok1.json.offer.proposedStart));
+            eq(400, (await s.pub("offerGet", "REQ-1001", "0".repeat(32))).status);
+            eq(400, (await s.pub("offerGet", "REQ-1001", "")).status);
+            eq(400, (await s.pub("offerGet", "REQ-9999", s.req().offer.token)).status);
+            eq(400, (await s.api.handlePublic({ op: "offerGet", args: [1, 2] })).status, "non-text arguments are refused");
+        });
+
+        test(G, "acceptingTheProposedTimeConfirmsTheJob", async () => {
+            const s = await offered();
+            const o = s.req().offer;
+            const out = await s.pub("offerRespond", "REQ-1001", o.token, "accept", o.proposedStart, "");
+            eq(200, out.status);
+            eq("accepted", out.json.result.result);
+            const r = s.req();
+            eq("IN_PROGRESS", r.status);
+            eq("T-01", r.assignedTechnicianId);
+            eq(new Date(o.proposedStart).toISOString(), r.scheduledStart);
+            eq(null, r.offer);
+            yes(r.customerMessage.includes("confirmed"));
+            eq("Technician confirmed by email", r.dispatchedBy);
+            eq(2, s.sent.length);
+            yes(s.sent[1].subject.includes("confirmed"));
+            const mine = (await s.call(ALICE, "me")).json.snapshot.state;
+            yes(mine.requests[0].scheduledStart);
+            eq("T-01", mine.technicians[0].id);
+            eq(400, (await s.pub("offerRespond", "REQ-1001", o.token, "accept", o.proposedStart)).status, "the link works once");
+        });
+
+        test(G, "aTechnicianCanNegotiateAnotherTimeTodayOrTomorrowOnly", async () => {
+            const s = await offered();
+            const o = s.req().offer;
+            const slots = DA.Offers.slots(Date.parse(o.sentAt), s.clock.t);
+            const later = new Date(slots[slots.length - 1]).toISOString();   // tomorrow's last slot
+            const bad = [
+                new Date(slots[slots.length - 1] + 24 * 60 * MINUTE).toISOString(),   // the day after tomorrow
+                new Date(slots[0] + 30 * MINUTE).toISOString(),                      // not on the hour
+                new Date(slots[0] - 24 * 60 * MINUTE).toISOString(),                 // yesterday
+                "not a date", ""
+            ];
+            for (const b of bad) eq(400, (await s.pub("offerRespond", "REQ-1001", o.token, "accept", b)).status, b);
+            eq("AWAITING_TECHNICIAN", s.req().status, "bad times change nothing");
+            const out = await s.pub("offerRespond", "REQ-1001", o.token, "accept", later, "Can only do the late slot");
+            eq(200, out.status);
+            eq(later, s.req().scheduledStart);
+            yes(s.req().offerHistory.some((h) => h.event === "accepted_new_time" && h.note.includes("late slot")));
+        });
+
+        test(G, "aDeclineMakesTheAgentOfferTheJobToTheNextBestTechnician", async () => {
+            const s = await offered({ script: [...dispatchScript("REQ-1001"), ...nextTech("REQ-1001", "T-35")] });
+            const o = s.req().offer;
+            const out = await s.pub("offerRespond", "REQ-1001", o.token, "decline", null, "On another job");
+            eq("declined", out.json.result.result);
+            const r = s.req();
+            eq("AWAITING_TECHNICIAN", r.status);
+            eq("T-35", r.offer.technicianId, "the next technician was offered the job");
+            eq("T-01", r.declinedTechnicianIds[0]);
+            eq(2, r.offerHistory.filter((h) => h.event === "offered").length);
+            const find = s.claude.sent.flatMap((b) => b.messages).flatMap((m) => Array.isArray(m.content) ? m.content : [])
+                .filter((c) => c.type === "tool_result" && c.content.includes("candidates"));
+            yes(find.length >= 2 && !find[find.length - 1].content.includes('"technicianId":"T-01"'), "the agent is not shown technicians who declined");
+            eq(2, s.sent.filter((m) => m.subject.includes("please confirm")).length);
+            yes(s.sent[s.sent.length - 1].body.includes(r.offer.token), "a new link for the new technician");
+            eq(400, (await s.pub("offerGet", "REQ-1001", o.token)).status, "the first link is dead");
+        });
+
+        test(G, "theAgentCannotOfferTheJobBackToATechnicianWhoDeclined", async () => {
+            const s = await offered({ script: [...dispatchScript("REQ-1001"), ...nextTech("REQ-1001", "T-01"),
+                toolUse("x", "send_to_audit_queue", { requestId: "REQ-1001", reason: "nobody" })] });
+            // the second run tries T-01 again, is refused, and the script's last tool call is not reached: the run ends in audit
+            const quiet = console.error; console.error = () => {};
+            try { await s.pub("offerRespond", "REQ-1001", s.req().offer.token, "decline", null, ""); } finally { console.error = quiet; }
+            const r = s.req();
+            yes(r.status !== "AWAITING_TECHNICIAN" || r.offer.technicianId !== "T-01", "never re-offered to T-01");
+            yes(s.store.state.data.auditLog.some((l) => l.includes("already declined or did not answer")), "the rule refused it");
+        });
+
+        test(G, "noAnswerInTimeIsTreatedAsADecline_P3WaitsFourHours", async () => {
+            const s = await offered({ script: [...dispatchScript("REQ-1001"), ...nextTech("REQ-1001", "T-35")] });
+            const o = s.req().offer;
+            eq(4 * 60 * MINUTE, Date.parse(o.expiresAt) - Date.parse(o.sentAt));
+            s.clock.t += 3 * 60 * MINUTE + 59 * MINUTE;
+            let out = await s.call(REP, "poll", 0, true);
+            eq("T-01", s.req().offer.technicianId, "still waiting after 3h59m");
+            s.clock.t += 2 * MINUTE;
+            out = await s.call(REP, "poll", 0, true);   // any page asking triggers the check
+            eq("T-35", s.req().offer.technicianId, "offered to the next technician after 4 hours");
+            yes(s.req().offerHistory.some((h) => h.event === "timeout" && h.technicianId === "T-01"));
+            yes(s.sent.some((m) => m.subject.includes("offer expired")));
+        });
+
+        test(G, "aP2WaitsOnlyOneHour", async () => {
+            const P2 = { impact: "MEDIUM", urgency: "MEDIUM", requiredSpecialty: "NETWORKING", requiredTools: [] };
+            const s = await offered({ script: [toolUse("a", "get_request", { requestId: "REQ-1001" }),
+                toolUse("c", "dispatch_request", { requestId: "REQ-1001", ...P2, technicianId: "T-01", rationale: "x" }), final("ok"),
+                ...nextTech("REQ-1001", "T-35")] });
+            eq(2, s.req().priority);
+            eq(60 * MINUTE, Date.parse(s.req().offer.expiresAt) - Date.parse(s.req().offer.sentAt));
+        });
+
+        test(G, "afterThreeTechniciansTheRequestGoesToTheAuditQueue", async () => {
+            const s = await offered({ script: [...dispatchScript("REQ-1001"), ...nextTech("REQ-1001", "T-35"), ...nextTech("REQ-1001", "T-39")] });
+            await s.pub("offerRespond", "REQ-1001", s.req().offer.token, "decline");
+            await s.pub("offerRespond", "REQ-1001", s.req().offer.token, "decline");
+            eq(3, s.req().offerHistory.filter((h) => h.event === "offered").length);
+            await s.pub("offerRespond", "REQ-1001", s.req().offer.token, "decline");
+            const r = s.req();
+            yes(r.needsAudit, "a rep takes over");
+            yes(r.auditReason.includes("3 technicians were tried"));
+            eq("NEW", r.status);
+            eq(null, r.offer);
+        });
+
+        test(G, "withoutAnAgentADeclineGoesStraightToTheAuditQueue", async () => {
+            const s = await offered({ simulate: true });
+            // same data, but the agent is switched off when the technician declines
+            const api2 = new DA.DispatchApi({ store: s.store, claude: null, now: () => s.clock.t });
+            const o = await api2.handlePublic({ op: "offerRespond", args: ["REQ-1001", s.req().offer.token, "decline", null, "busy"] });
+            eq(200, o.status);
+            const r = s.req();
+            yes(r.needsAudit, "no agent to choose again: a rep takes over");
+            yes(r.auditReason.includes("agent is not available"));
+            eq("NEW", r.status);
+        });
+
+        test(G, "aRepTakingOverCancelsTheOfferAndTellsTheTechnician", async () => {
+            const s = await offered();
+            const job = { impact: "LOW", urgency: "MEDIUM", specialty: "NETWORKING", tools: [], skills: [], parts: [], technicianId: "T-03", note: "mine" };
+            eq(200, (await s.call(REP, "repDispatch", "REQ-1001", job)).status);
+            const r = s.req();
+            eq("IN_PROGRESS", r.status);
+            eq("T-03", r.assignedTechnicianId);
+            eq(null, r.offer);
+            yes(s.sent.some((m) => m.subject.includes("offer cancelled")));
+            eq(null, r.scheduledStart);
+        });
+
+        test(G, "repsCannotSetAStatusWhileAnOfferIsOpenButCanSendItToAudit", async () => {
+            const s = await offered();
+            const out = await s.call(REP, "setStatus", "REQ-1001", "ON_HOLD");
+            eq(400, out.status);
+            yes(out.json.error.includes("Take over"));
+        });
+
+        test(G, "p1IsStillHeldForARepAndNeverEmailsAnyone", async () => {
+            const P1 = { impact: "HIGH", urgency: "HIGH", requiredSpecialty: "NETWORKING", requiredTools: [] };
+            const s = await offered({ script: [toolUse("a", "get_request", { requestId: "REQ-1001" }),
+                toolUse("c", "dispatch_request", { requestId: "REQ-1001", ...P1, technicianId: "T-06", rationale: "x" }), final("held")] });
+            eq(0, s.sent.length, "no email for a P1");
+            eq(0, s.store.state.data.outbox.length);
+            const r = s.req();
+            eq("NEW", r.status);
+            eq("T-06", r.proposedTechnicianId);
+            eq(200, (await s.call(REP, "approveProposal", "REQ-1001")).status);
+            eq("IN_PROGRESS", s.req().status);
+            eq(0, s.sent.length, "approving a P1 sends nothing either");
+        });
+
+        test(G, "aPendingOfferCountsTowardTheThreeJobLimit", async () => {
+            const s = await offered();
+            const svc = new DA.BrowserDispatchService({ state: clone(s.store.state.data) });
+            eq(1, svc.technicianLoad("T-01").active);
+            eq(0, svc.technicianLoad("T-01", "REQ-1001").active, "not counted against its own request");
+        });
+
+        test(G, "ifTheTechnicianNoLongerQualifiesAtReplyTimeTheJobMovesOn", async () => {
+            const s = await offered({ script: [...dispatchScript("REQ-1001"), ...nextTech("REQ-1001", "T-35")] });
+            const o = s.req().offer;
+            // three P3 jobs fill the technician's schedule before they answer
+            const d = clone(s.store.state.data);
+            for (let i = 0; i < 3; i++) d.requests.push({ ...clone(d.requests[0]), id: "REQ-90" + i, status: "IN_PROGRESS", assignedTechnicianId: "T-01", offer: null, priority: 3 });
+            s.store.state.data = d;
+            const out = await s.pub("offerRespond", "REQ-1001", o.token, "accept", o.proposedStart);
+            eq("unavailable", out.json.result.result);
+            yes(s.req().declinedTechnicianIds.includes("T-01"));
+            eq("T-35", s.req().offer.technicianId);
+        });
+
+        test(G, "olderSavedDataIsUpgradedToTheNewVersion", async () => {
+            const s = setup({ claude: null });
+            await withStaff(s);
+            const d = clone(s.store.state.data);
+            d.version = 2; delete d.outbox; delete d.mailCounter;
+            s.store.state.data = d;
+            const me = await s.call(REP, "me");
+            eq(200, me.status);
+            eq(3, s.store.state.data.version);
+            yes(Array.isArray(s.store.state.data.outbox));
+        });
+    }
+
+    // ================================================================== Central time slots
+
+    {
+        const G = "Central time";
+        test(G, "slotsAreTodayAndTomorrowOnTheHourBetweenSevenAndSixCentral", async () => {
+            const at = Date.parse("2026-12-01T16:10:00Z");   // 10:10 AM CST on Tue Dec 1
+            const slots = DA.Offers.slots(at, at);
+            eq(DA.Central.toMs(2026, 12, 1, 11), slots[0], "first slot is 11:00 (10:10 + 15 minutes rounds up)");
+            eq(DA.Central.toMs(2026, 12, 2, 18), slots[slots.length - 1], "last slot is tomorrow 6 PM");
+            eq(8 + 12, slots.length);
+            eq("Tue, Dec 1, 11:00 AM CST", DA.Central.label(slots[0]));
+            yes(slots.every((ms) => { const p = DA.Central.parts(ms); return p.min === 0 && p.h >= 7 && p.h <= 18; }));
+        });
+        test(G, "afterSixPMTheOfferProposesTomorrowMorning", async () => {
+            const at = Date.parse("2026-12-01T01:30:00Z");   // 7:30 PM CST on Mon Nov 30
+            eq("Tue, Dec 1, 7:00 AM CST", DA.Central.label(DA.Offers.proposedStart(at)));
+        });
+        test(G, "summerUsesDaylightTime", async () => {
+            eq("Wed, Jul 1, 9:00 AM CDT", DA.Central.label(DA.Central.toMs(2026, 7, 1, 9)));
         });
     }
 

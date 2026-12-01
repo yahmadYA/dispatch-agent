@@ -21,6 +21,7 @@ const USERS = {
 const db = { profiles: [], state: { version: 0, data: {} } };
 let anthropicScript = [];
 let anthropicCalls = 0;
+const mailRelayCalls = [];
 globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url);
     const h = init.headers || {};
@@ -29,6 +30,10 @@ globalThis.fetch = async (url, init = {}) => {
         anthropicCalls++;
         if (h["x-api-key"] !== "sk-ant-test") return json(401, { error: { message: "bad key" } });
         return json(200, anthropicScript.shift());
+    }
+    if (u.host === "script.google.com") {   // the mail relay
+        mailRelayCalls.push(JSON.parse(init.body));
+        return json(200, { ok: mailRelayCalls[mailRelayCalls.length - 1].secret === "relay-secret" });
     }
     if (u.pathname === "/auth/v1/user") {
         const user = USERS[(h.authorization || "").replace("Bearer ", "")];
@@ -112,7 +117,7 @@ const check = (name, cond, extra) => { if (cond) passed++; else { failed++; cons
     check("Claude was called 3 times", anthropicCalls === 3, String(anthropicCalls));
     r = await call("tok-cust", { op: "poll", args: [0, true] });
     const mine = r.json.snapshot.state.requests[0];
-    check("after the run the customer sees a technician", mine.status === "IN_PROGRESS" && r.json.snapshot.state.technicians[0].id === "T-01", JSON.stringify(mine));
+    check("after the run the customer is told a technician is being confirmed", mine.status === "AWAITING_TECHNICIAN" && mine.assignedTechnicianId === null && r.json.snapshot.state.technicians.length === 0 && !("offer" in mine), JSON.stringify(mine));
     check("an unchanged poll returns no snapshot", (await call("tok-cust", { op: "poll", args: [r.json.snapshot.version] })).json.unchanged === true);
 
     // admin promotes the customer; the new role works on the very next call
@@ -126,6 +131,34 @@ const check = (name, cond, extra) => { if (cond) passed++; else { failed++; cons
     pending.length = 0;
     r = await call("tok-cust", { op: "submit", args: ["Acme", "STR-0101", "Printer jam"] }, { env: { ...ENV, ANTHROPIC_API_KEY: "" } });
     check("without an Anthropic key the request is flagged for a rep", pending.length === 0 && r.json.snapshot.state.requests.some((x) => x.id === "REQ-1002" && x.needsAudit));
+
+    // ---- technician email offers through the real HTTP path (with a fake mail relay)
+    const MAILENV = { ...ENV, SITE_URL: SITE + "/dispatch", TECH_EMAIL: "demo.tech@gmail.com", MAIL_RELAY_URL: "https://script.google.com/macros/s/abc/exec", MAIL_RELAY_SECRET: "relay-secret" };
+    pending.length = 0;
+    anthropicScript = [
+        { content: [{ type: "tool_use", id: "a", name: "get_request", input: { requestId: "REQ-1003" } }] },
+        { content: [{ type: "tool_use", id: "b", name: "dispatch_request", input: { requestId: "REQ-1003", ...LOW, technicianId: "T-35", rationale: "nearest free" } }] },
+        { content: [{ type: "text", text: "Offered T-35." }] }
+    ];
+    r = await call("tok-cust", { op: "submit", args: ["Acme", "STR-0101", "Card reader at register 3 is broken."] }, { env: MAILENV });
+    await Promise.all(pending);
+    check("an offer email went through the relay to the shared address", mailRelayCalls.length === 1 && mailRelayCalls[0].to === "demo.tech@gmail.com" && mailRelayCalls[0].subject.includes("REQ-1003"), JSON.stringify(mailRelayCalls).slice(0, 300));
+    const link = /reply\.html#(REQ-1003)\.([0-9a-f]{32})/.exec(mailRelayCalls[0].body || "");
+    check("the email has a reply link on the site", !!link && mailRelayCalls[0].body.includes(SITE + "/dispatch/reply.html"));
+    const noAuth = (body, origin = SITE) => call(null, body, { origin, env: MAILENV });
+    check("the reply page needs no sign-in", (await noAuth({ op: "offerGet", args: ["REQ-1003", link[2]] })).json.offer.requestId === "REQ-1003");
+    check("a wrong token is refused", (await noAuth({ op: "offerGet", args: ["REQ-1003", "f".repeat(32)] })).status === 400);
+    check("the reply page is still blocked from other sites", (await noAuth({ op: "offerGet", args: ["REQ-1003", link[2]] }, "https://evil.example")).status === 403);
+    check("other operations still need a sign-in", (await noAuth({ op: "poll", args: [0, true] })).status === 401);
+    const offer = (await noAuth({ op: "offerGet", args: ["REQ-1003", link[2]] })).json.offer;
+    pending.length = 0;
+    r = await noAuth({ op: "offerRespond", args: ["REQ-1003", link[2], "accept", offer.proposedStart, "on my way"] });
+    await Promise.all(pending);
+    check("accepting confirms the job", r.status === 200 && r.json.result.result === "accepted", JSON.stringify(r.json));
+    check("a confirmation email followed", mailRelayCalls.length === 2 && mailRelayCalls[1].subject.includes("confirmed"));
+    r = await call("tok-cust", { op: "poll", args: [0, true] }, { env: MAILENV });
+    const done = r.json.snapshot.state.requests.find((x) => x.id === "REQ-1003");
+    check("the customer sees the confirmed technician and start time", done.status === "IN_PROGRESS" && done.assignedTechnicianId === "T-35" && !!done.scheduledStart && done.customerMessage.includes("confirmed"), JSON.stringify(done));
 
     console.log(passed + " passed, " + failed + " failed (worker end-to-end)");
     process.exit(failed ? 1 : 0);

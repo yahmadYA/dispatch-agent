@@ -44,8 +44,15 @@ Process:
    If no technician is eligible, you may retry once without optional parts or certifications if they were
    not essential; otherwise call send_to_audit_queue and say why.
 5. Call dispatch_request with a short rationale. P1 requests are automatically held for a support rep to
-   approve; that is expected, so do not try to work around it.
+   approve; that is expected, so do not try to work around it. For P2 and P3 the technician is not
+   dispatched yet: the system emails them an offer and they must confirm (they may also pick a different
+   start time today or tomorrow). That is expected too; nothing more to do after the offer is sent.
 6. Finish with one or two sentences saying what you did.
+
+Re-offering: if the request was offered before and the technician declined or did not answer, get_request
+lists them. You are asked again to pick the next best technician. Keep the earlier classification unless the
+facts say otherwise, call find_candidate_technicians (it leaves out technicians who already said no), and
+dispatch_request the best eligible one. If no eligible technician is left, call send_to_audit_queue.
 
 Work limits (enforced by the system): a technician can have at most 3 active jobs; a P1 can only go to a
 technician with no active jobs, and a technician working a P1 takes no other job until it is finished.

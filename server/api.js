@@ -19,7 +19,7 @@
     class StoreConflict extends Error {}
     DA.StoreConflict = StoreConflict;
 
-    const STATE_VERSION = 2;                       // must match service.js
+    const STATE_VERSION = 3;                       // must match service.js
     const TRIAGE_STALE_MS = 3 * 60 * 1000;         // an agent run silent for this long was interrupted
     const RANK = { customer: 1, rep: 2, admin: 3 };
     const ROLES = Object.keys(RANK);
@@ -32,6 +32,9 @@
         restock: "rep", transfer: "rep", adjust: "rep", auditLog: "rep",
         listUsers: "admin", setRole: "admin", resetDemoData: "admin"
     };
+
+    /** Operations that need no sign-in: the technician's reply page, protected by the secret token in its link. */
+    const PUBLIC_OPS = ["offerGet", "offerRespond"];
 
     const oneLine = (s) => {
         const t = s == null ? "" : String(s).replace(/\s+/g, " ").trim();
@@ -49,6 +52,9 @@
          * @param opts.bootstrapAdmins     lower-case emails that become admin on their first sign-in
          * @param opts.maxSubmitsPerHour   per customer account
          * @param opts.maxAgentRunsPerHour for everyone together (cost guard)
+         * @param opts.mailer              object with send({to, subject, body}), or null: emails are then only recorded (simulated)
+         * @param opts.techEmail           the address every technician's email goes to (demo setup)
+         * @param opts.siteUrl             public address of the website, used in the reply links
          */
         constructor(opts) {
             this.store = opts.store;
@@ -58,6 +64,101 @@
             this.maxSubmitsPerHour = opts.maxSubmitsPerHour || 10;
             this.maxAgentRunsPerHour = opts.maxAgentRunsPerHour || 60;
             this.now = opts.now || (() => Date.now());
+            this.mailer = opts.mailer || null;
+            this.techEmail = opts.techEmail || "";
+            this.siteUrl = String(opts.siteUrl || "").replace(/\/+$/, "");
+        }
+
+        newService(data) {
+            return new DA.BrowserDispatchService({
+                ...(data ? { state: data } : {}), clock: this.now, siteUrl: this.siteUrl, canReassign: !!this.claude
+            });
+        }
+
+        isPublic(op) {
+            return typeof op === "string" && PUBLIC_OPS.includes(op);
+        }
+
+        /** Operations from the technician's reply page. No account: the token in the link is the proof. */
+        async handlePublic(body) {
+            const args = Array.isArray(body.args) ? body.args : null;
+            if (!args || args.length > 6 || !args.every((a) => a == null || typeof a === "string")) {
+                return fail(400, "Bad request.", "bad_request");
+            }
+            try {
+                return await this["pub_" + body.op](args);
+            } catch (e) {
+                if (e instanceof DispatchError) return fail(400, e.message, "rule");
+                if (e instanceof StoreConflict) return fail(409, "The queue is busy right now. Please try again.", "busy");
+                console.error("API error in " + body.op + ":", e && e.stack ? e.stack : e);
+                return fail(500, "Something went wrong on the server. Please try again.", "server");
+            }
+        }
+
+        async pub_offerGet(args) {
+            const { svc } = await this.load(false);
+            const r = svc.offerForToken(args[0], args[1]);
+            if (!r) throw new DispatchError("This link is no longer valid. The job may already have been answered, reassigned or expired.");
+            const t = svc.getTechnician(r.offer.technicianId);
+            const slots = DA.Offers.slots(Date.parse(r.offer.sentAt), this.now())
+                .map((ms) => ({ startAt: new Date(ms).toISOString(), label: DA.Central.label(ms) }));
+            return ok({
+                offer: {
+                    requestId: r.id, priorityName: DA.Itsm.priorityName(r.priority), clientName: r.clientName,
+                    location: svc.locationLine(r), description: String(r.description || "").substring(0, 1000),
+                    needs: [r.requiredSpecialty, ...(r.requiredTools || []).map((x) => "tool: " + x),
+                        ...(r.requestedParts || []).map((p) => p.qty + " x " + p.sku)].filter(Boolean),
+                    technicianName: t ? t.name : r.offer.technicianId,
+                    proposedStart: r.offer.proposedStart, proposedLabel: DA.Central.label(r.offer.proposedStart),
+                    expiresAt: r.offer.expiresAt, expiresLabel: DA.Central.label(r.offer.expiresAt),
+                    slots
+                }
+            });
+        }
+
+        /** args: [requestId, token, "accept"|"decline", startAt, note] */
+        async pub_offerRespond(args) {
+            const { result } = await this.mutate((svc) => svc.answerOffer(args[0], args[1], args[2], args[3], args[4]));
+            const background = result.reassign ? this.triage(args[0], true) : this.flushOutbox();
+            return ok({ result: { result: result.result, message: result.message } }, background);
+        }
+
+        /** Sends queued emails (or marks them simulated when no mailer is set up). Never throws. */
+        async flushOutbox() {
+            try {
+                const peek = await this.load(false);
+                if (!(peek.svc.state.outbox || []).some((m) => m.status === "queued")) return;
+                const live = !!(this.mailer && this.techEmail);
+                let claimed = [];
+                await this.mutate((svc) => {
+                    if (live) claimed = svc.claimQueuedMail();
+                    else svc.finishMail(svc.state.outbox.filter((m) => m.status === "queued").map((m) => ({ id: m.id, status: "simulated" })));
+                });
+                if (!live || claimed.length === 0) return;
+                const results = [];
+                for (const m of claimed) {
+                    try {
+                        await this.mailer.send({ to: this.techEmail, subject: m.subject, body: m.body });
+                        results.push({ id: m.id, status: "sent" });
+                    } catch (e) {
+                        console.error("Email " + m.id + " failed:", e && e.message);
+                        results.push({ id: m.id, status: "failed", error: oneLine(e && e.message) });
+                    }
+                }
+                await this.mutate((svc) => svc.finishMail(results));
+            } catch (e) {
+                console.error("Outbox could not be processed:", e && e.stack ? e.stack : e);
+            }
+        }
+
+        /** After expiring offers: the agent picks the next technician for each one that should be re-offered. */
+        followUp(expired) {
+            const ids = expired.filter((e) => e.reassign).map((e) => e.id);
+            if (ids.length === 0 && expired.length === 0) return null;
+            return (async () => {
+                for (const id of ids) await this.triage(id, true);
+                await this.flushOutbox();
+            })();
         }
 
         // ------------------------------------------------------------------ entry point
@@ -113,11 +214,15 @@
         async load(persist) {
             const row = await this.store.loadState();
             const data = row.data;
-            const valid = data && data.version === STATE_VERSION && Array.isArray(data.requests);
-            const svc = new DA.BrowserDispatchService(valid ? { state: data } : {});
+            const upgraded = DA.BrowserDispatchService.migrate(data);   // older saved data is brought up to date
+            const valid = !!upgraded;
+            const migrated = valid && upgraded.migrated === true;
+            if (migrated) delete upgraded.migrated;
+            const svc = this.newService(valid ? upgraded : null);
             let version = row.version;
             const recovered = svc.recoverInterruptedTriage(TRIAGE_STALE_MS);
-            const dirty = !valid || recovered.length > 0;
+            const expired = persist ? svc.expireOffers() : [];   // technicians who did not answer in time
+            const dirty = !valid || migrated || recovered.length > 0 || expired.length > 0;
             if (dirty && persist) {
                 try {
                     version = await this.store.saveState(svc.state, version);
@@ -126,7 +231,7 @@
                     return this.load(persist);   // someone else saved first: start again
                 }
             }
-            return { svc, version, dirty };
+            return { svc, version, dirty, expired };
         }
 
         /** Runs fn on the latest state and saves. If someone else saved first, it runs again on their state. */
@@ -151,12 +256,18 @@
             let state;
             if (RANK[profile.role] >= RANK.rep) {
                 // Everything except the audit log, which is large and downloaded on request.
-                state = { ...s, auditLog: [], customerRequests: [] };
+                const noTokens = s.requests.map((r) => {
+                    if (!r.offer) return r;
+                    const { token, ...offer } = r.offer;   // the reply link is only in the technician's email
+                    return { ...r, offer };
+                });
+                state = { ...s, requests: noTokens, auditLog: [], customerRequests: [] };
             } else {
                 const mine = s.requests.filter((r) => r.ownerId === profile.id).map((r) => ({
                     id: r.id, clientName: r.clientName, locationId: r.locationId, description: r.description,
                     createdAt: r.createdAt, status: r.status, priority: r.priority, needsAudit: r.needsAudit,
                     assignedTechnicianId: r.assignedTechnicianId, customerMessage: r.customerMessage,
+                    scheduledStart: r.scheduledStart || null, offerExpiresAt: r.offer ? r.offer.expiresAt : null,
                     ownerId: r.ownerId
                 }));
                 const techIds = new Set(mine.map((r) => r.assignedTechnicianId).filter(Boolean));
@@ -164,7 +275,7 @@
                     version: s.version, counter: 0, warehouses: [], locations: s.locations,
                     technicians: s.technicians.filter((t) => techIds.has(t.id)).map((t) => ({ id: t.id, name: t.name })),
                     stock: {}, vanPar: {}, requests: mine, activity: [], auditLog: [], inventoryLog: [],
-                    customerRequests: [], triaging: {}
+                    customerRequests: [], triaging: {}, outbox: []
                 };
             }
             return { version, state, me: this.publicProfile(profile), agent: !!this.claude };
@@ -174,8 +285,8 @@
 
         async op_me(profile) {
             await this.store.touchProfile(profile.id);
-            const { svc, version } = await this.load(true);
-            return ok({ me: this.publicProfile(profile), snapshot: this.snapshot(profile, svc, version) }, null);
+            const { svc, version, expired } = await this.load(true);
+            return ok({ me: this.publicProfile(profile), snapshot: this.snapshot(profile, svc, version) }, this.followUp(expired));
         }
 
         /** args: [sinceVersion, forceFullCheck]. Cheap when nothing changed (reads one number). */
@@ -186,8 +297,8 @@
                 const v = await this.store.getVersion();
                 if (v === since) return ok({ unchanged: true, version: v });
             }
-            const { svc, version } = await this.load(true);
-            return ok({ snapshot: this.snapshot(profile, svc, version) });
+            const { svc, version, expired } = await this.load(true);
+            return ok({ snapshot: this.snapshot(profile, svc, version) }, this.followUp(expired));
         }
 
         /** args: [clientName, locationId, description] */
@@ -229,7 +340,7 @@
          * one step. If someone else saved in the meantime, the agent's tool calls are replayed on the latest
          * state, where every rule is checked again, so the result is always valid.
          */
-        async triage(requestId) {
+        async triage(requestId, reassign) {
             const rec = [];
             let first;
             try {
@@ -247,7 +358,11 @@
             let summary = null;
             let error = null;
             try {
-                summary = await agent.run("Triage and dispatch service request " + requestId + ".", () => svc.markTriage(requestId));
+                const task = reassign
+                    ? "Service request " + requestId + " was offered to a technician who declined or did not answer. Choose the next best technician "
+                        + "and dispatch it (call get_request first; it lists who to skip)."
+                    : "Triage and dispatch service request " + requestId + ".";
+                summary = await agent.run(task, () => svc.markTriage(requestId));
             } catch (e) {
                 error = e;
             }
@@ -256,6 +371,7 @@
             } catch (e) {
                 console.error("Triage result could not be saved:", e);   // the stale-run recovery will flag the request
             }
+            await this.flushOutbox();   // an offer email may have been queued
         }
 
         async finishTriage(id, rec, first, summary, error) {
@@ -308,7 +424,8 @@
                 svc.logActivity((requestId ? requestId + ": " : "") + what + " by " + (profile.email || profile.id));
                 return r;
             });
-            return ok({ snapshot: this.snapshot(profile, svc, version) });
+            const mail = svc.state.outbox.some((m) => m.status === "queued");
+            return ok({ snapshot: this.snapshot(profile, svc, version) }, mail ? this.flushOutbox() : null);
         }
 
         op_approveProposal(p, a) { return this.rep(p, a[0], (s) => s.approveProposal(a[0]), "proposal approved"); }
@@ -354,5 +471,6 @@
         }
     }
 
+    DispatchApi.PUBLIC_OPS = PUBLIC_OPS;
     DA.DispatchApi = DispatchApi;
 })();

@@ -43,7 +43,8 @@
 
             for (const s of STATUS_ORDER) {
                 this.statusFilter.append(el("option", { value: s }, STATUS_LABELS[s]));
-                this.statusChoice.append(el("option", { value: s }, STATUS_LABELS[s]));
+                // "Confirming technician" is set by the system when an offer is sent, not picked by hand.
+                if (s !== Status.AWAITING_TECHNICIAN) this.statusChoice.append(el("option", { value: s }, STATUS_LABELS[s]));
             }
 
             const tech = (r) => {
@@ -285,6 +286,20 @@
                     el("dd", null, r.requestedParts.map((p) => p.qty + " x " + p.sku).join(", ")
                         + (r.assignedTechnicianId ? "" : "  (reserved when dispatched)")));
             }
+            if (r.offer) {
+                kv.append(el("dt", null, "Offer sent to"),
+                    el("dd", null, this.techLabel(r.offer.technicianId),
+                        el("div", { class: "muted" }, "Offer " + r.offer.number + " of " + DA.Offers.MAX_OFFERS + ". Answer due "
+                            + DA.Central.label(r.offer.expiresAt) + ". Proposed start " + DA.Central.label(r.offer.proposedStart) + ".")));
+            }
+            if (r.scheduledStart) kv.append(el("dt", null, "Confirmed start"), el("dd", null, DA.Central.label(r.scheduledStart)));
+            if ((r.offerHistory || []).length > 0) {
+                const names = { offered: "offered to", declined: "declined by", timeout: "no answer from", unavailable: "could not take it:",
+                    accepted: "accepted by", accepted_new_time: "accepted by (new time)", cancelled: "cancelled for" };
+                kv.append(el("dt", null, "Offer history"), el("dd", null, ...r.offerHistory.map((h) =>
+                    el("div", null, when(h.at) + "  " + (names[h.event] || h.event) + " " + h.technicianId
+                        + (h.startAt ? " for " + DA.Central.label(h.startAt) : "") + (h.note ? " (" + h.note + ")" : "")))));
+            }
             if (r.assignedTechnicianId != null) {
                 kv.append(el("dt", null, "Assigned"),
                     el("dd", null, this.techLabel(r.assignedTechnicianId), el("span", { class: "muted" }, "   (dispatched by " + r.dispatchedBy + ")")));
@@ -292,6 +307,17 @@
             if (r.dispatchNote != null) kv.append(el("dt", null, "Dispatch note"), el("dd", null, r.dispatchNote));
             if (kv.childNodes.length) d.append(kv);
 
+            const mails = (this.service.state.outbox || []).filter((m) => m.requestId === r.id);
+            if (mails.length > 0) {
+                d.append(el("div", { class: "section-label" }, "Emails to technicians"));
+                for (const m of [...mails].reverse()) {
+                    d.append(el("details", { class: "mail" },
+                        el("summary", null, when(m.at) + "  " + m.technicianId + "  " + m.kind + "  ", el("span", { class: "mail-" + m.status }, m.status)),
+                        el("div", { class: "mail-subject" }, m.subject),
+                        el("pre", { class: "mailbody" }, m.body),
+                        m.error ? el("div", { class: "warn" }, m.error) : null));
+                }
+            }
             d.append(el("div", { class: "section-label" }, "Customer sees"), el("div", { class: "customer-sees" }, r.customerMessage));
             d.scrollTop = selectionChanged ? 0 : keepScroll;
         }

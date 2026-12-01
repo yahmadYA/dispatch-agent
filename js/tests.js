@@ -30,6 +30,12 @@
 
     const newService = () => new DA.BrowserDispatchService();   // in-memory, no storage
 
+    /** A P2/P3 agent dispatch is now an email offer. This plays the technician accepting the proposed time. */
+    const confirm = (svc, id) => {
+        const r = svc.findRequest(id);
+        return svc.answerOffer(id, r.offer.token, "accept", r.offer.proposedStart);
+    };
+
     /** Impact/urgency pairs that give each priority through the ITSM matrix. */
     const LEVELS_FOR = { 1: ["HIGH", "HIGH"], 2: ["MEDIUM", "MEDIUM"], 3: ["LOW", "MEDIUM"] };
     const job = (priority, technicianId, extra) => Object.assign({
@@ -108,7 +114,10 @@
             const svc = newService();
             const r3 = request(svc);
             const o3 = agentDispatch(svc, r3, 3, "T-01");
-            assertEquals("DISPATCHED", o3.outcome);
+            assertEquals("OFFER_SENT", o3.outcome);
+            assertEquals(Status.AWAITING_TECHNICIAN, svc.getRequest(r3.id).status);
+            assertNull(svc.getRequest(r3.id).dispatchedAt, "not dispatched until the technician confirms");
+            assertEquals("accepted", confirm(svc, r3.id).result);
             const d = svc.getRequest(r3.id);
             assertEquals(Status.IN_PROGRESS, d.status);
             assertEquals("T-01", d.assignedTechnicianId);
@@ -117,7 +126,7 @@
             assertEquals(Itsm.deadlines(d.createdAt, 3).respondBy, d.respondBy);
             assertTrue(d.dispatchedAt != null, "the response time is recorded");
             assertEquals("met", Itsm.slaStatus(d).response.state);
-            assertEquals("DISPATCHED", agentDispatch(svc, request(svc), 2, "T-01").outcome);
+            assertEquals("OFFER_SENT", agentDispatch(svc, request(svc), 2, "T-01").outcome);
         });
 
         test(G, "p1IsHeldUntilARepApproves", () => {
@@ -144,7 +153,7 @@
             const r = request(svc);
             // even if the model sends a priority, only impact and urgency count
             const o = svc.applyAgentDispatch(r.id, Object.assign(job(3, "T-01"), { priority: 1 }));
-            assertEquals("DISPATCHED", o.outcome);
+            assertEquals("OFFER_SENT", o.outcome);
             assertEquals(3, svc.getRequest(r.id).priority);
         });
 
@@ -172,7 +181,7 @@
             const e = assertThrows(() => agentDispatch(svc, request(svc), 3, "T-01", { skills: ["FOA CFOT"] }));
             assertTrue(e.message.includes("certification"));
             assertThrows(() => agentDispatch(svc, request(svc), 3, "T-01", { skills: ["Wizard"] }));
-            assertEquals("DISPATCHED", agentDispatch(svc, request(svc), 3, "T-01", { skills: ["Cisco CCNA"] }).outcome);
+            assertEquals("OFFER_SENT", agentDispatch(svc, request(svc), 3, "T-01", { skills: ["Cisco CCNA"] }).outcome);
         });
 
         test(G, "unknownLocationCannotBeAutoDispatchedAndGoesToAudit", () => {
@@ -209,6 +218,8 @@
             const r = request(svc);
             assertThrows(() => svc.setStatus(r.id, Status.IN_PROGRESS));   // no technician yet
             agentDispatch(svc, r, 3, "T-01");
+            assertThrows(() => svc.setStatus(r.id, Status.ON_HOLD));   // still waiting for the technician's email reply
+            confirm(svc, r.id);
             assertEquals(Status.ON_HOLD, svc.setStatus(r.id, Status.ON_HOLD).status);
             assertEquals(Status.IN_PROGRESS, svc.setStatus(r.id, Status.IN_PROGRESS).status);
             const done = svc.setStatus(r.id, Status.COMPLETE);
@@ -246,8 +257,8 @@
 
         test(G, "atMostThreeActiveJobs", () => {
             const svc = newService();
-            for (let i = 0; i < 3; i++) {
-                assertEquals("DISPATCHED", svc.applyAgentDispatch(request(svc).id, job(3, "T-01")).outcome);
+            for (let i = 0; i < 3; i++) {   // a pending offer holds a place, like an active job
+                assertEquals("OFFER_SENT", svc.applyAgentDispatch(request(svc).id, job(3, "T-01")).outcome);
             }
             const e = assertThrows(() => svc.applyAgentDispatch(request(svc).id, job(3, "T-01")));
             assertTrue(e.message.includes("active jobs (maximum 3)"));
@@ -271,7 +282,7 @@
             assertTrue(e.message.includes("working a P1"));
             assertThrows(() => svc.repDispatch(request(svc).id, job(2, "T-01")));
             svc.setStatus(p1.id, Status.COMPLETE);
-            assertEquals("DISPATCHED", svc.applyAgentDispatch(request(svc).id, job(3, "T-01")).outcome, "free again after the P1");
+            assertEquals("OFFER_SENT", svc.applyAgentDispatch(request(svc).id, job(3, "T-01")).outcome, "free again after the P1");
         });
 
         test(G, "candidateListShowsTheP1Rule", () => {
@@ -326,6 +337,8 @@
             const svc = setUp();
             const r = request(svc);
             svc.applyAgentDispatch(r.id, withParts(3, "T-01", [{ sku: "SW-24P", qty: 2 }]));
+            assertNull(svc.getRequest(r.id).partsStatus, "parts are reserved when the technician confirms");
+            confirm(svc, r.id);
             const d = svc.getRequest(r.id);
             assertEquals("RESERVED", d.partsStatus);
             assertEquals(JSON.stringify([{ sku: "SW-24P", qty: 1, from: "T-01" }, { sku: "SW-24P", qty: 1, from: "WH-MW" }]),
@@ -340,6 +353,7 @@
             const svc = setUp();
             const r = request(svc);
             svc.applyAgentDispatch(r.id, withParts(3, "T-01", [{ sku: "SW-24P", qty: 1 }]));
+            confirm(svc, r.id);
             svc.setStatus(r.id, Status.COMPLETE);
             assertEquals("CONSUMED", svc.getRequest(r.id).partsStatus);
             assertEquals(0, svc.onHand("T-01", "SW-24P"), "used parts do not come back");
@@ -351,6 +365,7 @@
             const svc = setUp();
             const r = request(svc);
             svc.applyAgentDispatch(r.id, withParts(3, "T-01", [{ sku: "SW-24P", qty: 2 }]));
+            confirm(svc, r.id);
             svc.repDispatch(r.id, job(3, "T-05", { specialty: null, tools: [] }));
             assertEquals(1, svc.onHand("T-01", "SW-24P"));
             assertEquals(5, svc.onHand("WH-MW", "SW-24P"));
@@ -361,7 +376,8 @@
         test(G, "reDispatchingToTheSameTechnicianCanReuseItsOwnReservation", () => {
             const svc = setUp();
             const r = request(svc);
-            svc.applyAgentDispatch(r.id, withParts(3, "T-01", [{ sku: "SW-24P", qty: 6 }]));   // takes all 6
+            svc.applyAgentDispatch(r.id, withParts(3, "T-01", [{ sku: "SW-24P", qty: 6 }]));
+            confirm(svc, r.id);   // takes all 6
             const again = svc.repDispatch(r.id, withParts(2, "T-01", [{ sku: "SW-24P", qty: 6 }]));
             assertEquals(6, again.reservedParts.reduce((n, p) => n + p.qty, 0));
         });
@@ -408,7 +424,9 @@
 
         test(G, "reservedStockCannotBeMoved", () => {
             const svc = setUp();
-            svc.applyAgentDispatch(request(svc).id, withParts(3, "T-01", [{ sku: "SW-24P", qty: 1 }]));
+            const rid = request(svc).id;
+            svc.applyAgentDispatch(rid, withParts(3, "T-01", [{ sku: "SW-24P", qty: 1 }]));
+            confirm(svc, rid);
             assertThrows(() => svc.transfer("T-01", "WH-MW", "SW-24P", 1));
         });
 
@@ -532,10 +550,10 @@
             const r = call("dispatch_request", dispatchJson("MEDIUM", "MEDIUM", "T-01", '["cable tester"]'));
             assertFalse(r.isError);
             const out = JSON.parse(r.content);
-            assertEquals("DISPATCHED", out.outcome);
+            assertEquals("OFFER_SENT", out.outcome);
             assertEquals(2, out.priority);
             assertTrue(out.respondBy != null);
-            assertEquals(Status.IN_PROGRESS, svc.getRequest(id).status);
+            assertEquals(Status.AWAITING_TECHNICIAN, svc.getRequest(id).status);
 
             const id1 = svc.submit("Acme Co", "STR-0101", "Entire store has no network").id;
             const held = call("dispatch_request", dispatchJson("HIGH", "HIGH", "T-06", '["cable tester"]', id1));
@@ -550,7 +568,8 @@
             const r = call("dispatch_request", dispatchJson("LOW", "LOW", "T-01", "[]", id,
                 ',"requiredSkills":["Cisco CCNA"],"requiredParts":[{"sku":"SFP-10G","qty":2}]'));
             assertFalse(r.isError, r.content);
-            assertTrue(r.content.includes("SFP-10G"));
+            assertEquals(2, svc.onHand("T-01", "SFP-10G"), "parts stay on the van until the technician confirms");
+            confirm(svc, id);
             assertEquals(0, svc.onHand("T-01", "SFP-10G"));
         });
 
@@ -627,7 +646,7 @@
             agent.setActivityListener((l) => svc.logActivity(l));
             await agent.run("Triage and dispatch service request " + id + ".");
             const r = svc.getRequest(id);
-            assertEquals(Status.IN_PROGRESS, r.status);
+            assertEquals(Status.AWAITING_TECHNICIAN, r.status);
             assertEquals(3, r.priority);
             assertEquals(4, client.sent.length);
             const last = client.sent[3];

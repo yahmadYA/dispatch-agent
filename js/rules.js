@@ -375,9 +375,90 @@
     DA.locationFullAddress = locationFullAddress;
 
     /** Status identifiers (Java enum names) and their display labels. */
-    DA.Status = Object.freeze({ NEW: "NEW", IN_PROGRESS: "IN_PROGRESS", COMPLETE: "COMPLETE", ON_HOLD: "ON_HOLD" });
-    DA.STATUS_ORDER = Object.freeze(["NEW", "IN_PROGRESS", "COMPLETE", "ON_HOLD"]);
-    DA.STATUS_LABELS = Object.freeze({
-        NEW: "New", IN_PROGRESS: "In progress", COMPLETE: "Complete", ON_HOLD: "On hold"
+    DA.Status = Object.freeze({
+        NEW: "NEW", AWAITING_TECHNICIAN: "AWAITING_TECHNICIAN", IN_PROGRESS: "IN_PROGRESS", COMPLETE: "COMPLETE", ON_HOLD: "ON_HOLD"
     });
+    DA.STATUS_ORDER = Object.freeze(["NEW", "AWAITING_TECHNICIAN", "IN_PROGRESS", "COMPLETE", "ON_HOLD"]);
+    DA.STATUS_LABELS = Object.freeze({
+        NEW: "New", AWAITING_TECHNICIAN: "Confirming technician", IN_PROGRESS: "In progress", COMPLETE: "Complete", ON_HOLD: "On hold"
+    });
+
+    // ------------------------------------------------------------------ Central time and technician offers
+
+    const CENTRAL_TZ = "America/Chicago";   // Central Time (CST in winter, CDT in summer)
+    let partsFormat = null;
+
+    /** Wall-clock parts in Central time for an instant (ms). */
+    function centralParts(ms) {
+        if (!partsFormat) {
+            partsFormat = new Intl.DateTimeFormat("en-US", {
+                timeZone: CENTRAL_TZ, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+                hour: "2-digit", minute: "2-digit"
+            });
+        }
+        const o = {};
+        for (const p of partsFormat.formatToParts(new Date(ms))) o[p.type] = p.value;
+        return { y: +o.year, m: +o.month, d: +o.day, h: +o.hour % 24, min: +o.minute };
+    }
+
+    /** The instant (ms) at which Central wall clocks read y-m-d h:00. Day overflow (d+1) is fine. */
+    function centralToMs(y, m, d, h) {
+        const target = Date.UTC(y, m - 1, d, h, 0);
+        let guess = target;
+        for (let i = 0; i < 3; i++) {
+            const p = centralParts(guess);
+            const diff = Date.UTC(p.y, p.m - 1, p.d, p.h, p.min) - target;
+            if (diff === 0) break;
+            guess -= diff;
+        }
+        return guess;
+    }
+
+    /** "Tue, Dec 1, 9:00 AM CST" */
+    function centralLabel(msOrIso) {
+        const ms = typeof msOrIso === "number" ? msOrIso : new Date(msOrIso).getTime();
+        return new Intl.DateTimeFormat("en-US", {
+            timeZone: CENTRAL_TZ, weekday: "short", month: "short", day: "numeric",
+            hour: "numeric", minute: "2-digit", timeZoneName: "short"
+        }).format(new Date(ms));
+    }
+
+    /**
+     * Technician offers: a technician the agent picks (P2 and P3 only) must confirm by email.
+     * Start times can only be today or tomorrow (Central time), on the hour from 7 AM to 6 PM.
+     */
+    const Offers = {
+        TIMEOUT_MIN: Object.freeze({ 2: 60, 3: 240 }),   // how long a technician has to answer
+        MAX_OFFERS: 3,                                   // technicians tried before a rep takes over
+        FIRST_START_HOUR: 7,
+        LAST_START_HOUR: 18,
+        MIN_LEAD_MIN: 15,                                // a start time must be at least this far ahead
+        MAX_NOTE: 300,
+
+        /** Allowed start times (ms): the day the offer was sent and the next day, not already past (or too soon). */
+        slots(sentAtMs, nowMs) {
+            const base = centralParts(sentAtMs);
+            const out = [];
+            for (let day = 0; day <= 1; day++) {
+                for (let h = Offers.FIRST_START_HOUR; h <= Offers.LAST_START_HOUR; h++) {
+                    const ms = centralToMs(base.y, base.m, base.d + day, h);
+                    if (ms >= nowMs + Offers.MIN_LEAD_MIN * 60000) out.push(ms);
+                }
+            }
+            return out;
+        },
+
+        /** The start time the system proposes: the first slot at least 15 minutes after the offer is sent. */
+        proposedStart(sentAtMs) {
+            const slots = Offers.slots(sentAtMs, sentAtMs + 15 * 60000);
+            return slots.length ? slots[0] : null;
+        },
+
+        timeoutMs(priority) {
+            return (Offers.TIMEOUT_MIN[priority] || 60) * 60000;
+        }
+    };
+
+    DA.Central = Object.freeze({ TZ: CENTRAL_TZ, parts: centralParts, toMs: centralToMs, label: centralLabel });
+    DA.Offers = Offers;
 })();

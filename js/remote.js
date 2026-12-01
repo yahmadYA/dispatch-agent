@@ -77,8 +77,8 @@
     DA.ApiClient = ApiClient;
 
     const EMPTY_STATE = () => ({
-        version: 2, counter: 0, warehouses: [], locations: [], technicians: [], stock: {}, vanPar: {},
-        requests: [], activity: [], auditLog: [], inventoryLog: [], customerRequests: [], triaging: {}
+        version: 3, counter: 0, warehouses: [], locations: [], technicians: [], stock: {}, vanPar: {},
+        requests: [], activity: [], auditLog: [], inventoryLog: [], customerRequests: [], triaging: {}, outbox: [], mailCounter: 0
     });
 
     const POLL_FAST_MS = 3000;     // while the agent is working on a request
@@ -144,7 +144,14 @@
             const tick = async () => {
                 try {
                     this.polls++;
-                    await this.refresh(this.polls % FULL_CHECK_EVERY === 0);
+                    // An offer whose answer time has passed changes nothing in the database until someone asks the
+                    // server to check, so any open page does that.
+                    const now = Date.now();
+                    const overdue = this.state.requests.some((r) => {
+                        const due = r.offer ? r.offer.expiresAt : r.offerExpiresAt;
+                        return r.status === "AWAITING_TECHNICIAN" && due && Date.parse(due) <= now;
+                    });
+                    await this.refresh(overdue || this.polls % FULL_CHECK_EVERY === 0);
                 } catch (e) {
                     if (this.pollHandler) this.pollHandler(e);
                 }

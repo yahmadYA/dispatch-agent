@@ -109,6 +109,40 @@ Repository ▸ **Settings ▸ Pages** ▸ deploy from branch `main`, folder `/ (
 
 `worker/`, `server/`, `supabase/` and `tests/` are not used by the website; they can stay in the repository for your team.
 
+## Technician email offers (P2 and P3)
+
+When the agent picks a technician for a **P2 or P3** request, the technician is not dispatched yet. The request moves to **Confirming technician** and the technician gets an email with a link to a reply page (`reply.html`). On that page they can:
+
+- **accept** the proposed start time,
+- **pick another start time**: only today or tomorrow (the day the email was sent), on the hour from 7 AM to 6 PM **Central time**, or
+- **say they cannot take it.**
+
+What happens next:
+
+- **Accepted:** the request becomes In progress with a confirmed start time, parts are reserved, and the customer sees the time.
+- **Declined, no answer in time, or no longer eligible:** the agent is asked again and offers the job to the next best technician. Technicians who already said no are never offered it again.
+  The wait is **1 hour for a P2** and **4 hours for a P3**. After **3 technicians** the request goes to the audit queue for a rep.
+- **P1 is unchanged:** the agent proposes, a rep approves, and **no emails are sent**. A rep who uses *Take over / Dispatch* also dispatches immediately; an open offer is cancelled and the technician is told.
+- A pending offer counts toward the technician's 3-job limit, so one technician is not offered four jobs at once.
+- Time-outs are noticed when any page is open (each open page asks the server to check when an offer is overdue).
+
+### Sending the emails (Gmail through Apps Script, no email service needed)
+
+1. Go to <https://script.google.com>, create a project, and paste in `mail-relay/Code.gs`. Change `SECRET` to a long random password.
+2. **Deploy ▸ New deployment ▸ Web app**, *Execute as: Me*, *Who has access: Anyone*. Approve the prompts and copy the Web app URL (it ends in `/exec`).
+3. In Cloudflare ▸ your Worker ▸ Settings ▸ Variables and Secrets, add:
+
+| Name | Type | Value |
+|---|---|---|
+| `SITE_URL` | Text | your website's address with no trailing slash, e.g. `https://your-name.github.io/your-repo` |
+| `TECH_EMAIL` | Text | the one address every technician's email goes to (demo setup) |
+| `MAIL_RELAY_URL` | Text | the Web app URL from step 2 |
+| `MAIL_RELAY_SECRET` | Secret | the same password you put in `Code.gs` |
+
+Emails are sent from the Gmail account that owns the script. Each email's subject names the technician and request, so with one shared inbox you can tell them apart.
+
+**No relay set up?** Nothing breaks: the emails are recorded as *simulated* and a rep can open any request, expand **Emails to technicians**, and read the message and its reply link. That is enough to demo the whole flow.
+
 ## Day-to-day notes
 
 - **Live updates.** Open pages check for changes every 10 seconds (every 3 seconds while the agent is working on a request) and pause when the tab is in the background.
@@ -136,10 +170,12 @@ Repository ▸ **Settings ▸ Pages** ▸ deploy from branch `main`, folder `/ (
 |---|---|
 | `index.html`, `css/`, `js/` | The website: screens (`js/ui/`), sign-in (`js/auth.js`), server connection (`js/remote.js`) |
 | `js/rules.js`, `js/service.js`, `js/tools.js`, `js/agent.js` | The rules and the agent. **Run on the server**; the website only uses `rules.js` and the read side of `service.js` |
-| `server/` | The API (`api.js`), Supabase and Anthropic clients, the Worker entry point, `build.js` |
+| `server/` | The API (`api.js`), Supabase, Anthropic and mail clients, the Worker entry point, `build.js` |
+| `reply.html`, `js/reply.js` | The technician's reply page (opened from the email link, no sign-in) |
+| `mail-relay/Code.gs` | The Google Apps Script that sends the emails from your Gmail |
 | `worker/worker.js` | **Generated** single file to paste into Cloudflare. Rebuild with `node server/build.js` after changing `js/` or `server/` |
 | `supabase/schema.sql` | Database tables and locks |
-| `tests/` | `node tests/run.js` runs every test (about 125) with no network and no keys |
+| `tests/` | `node tests/run.js` runs every test (about 155) with no network and no keys |
 | `data-tools/` | Generator for the demo technicians, locations and stock |
 
 ## Changing things
