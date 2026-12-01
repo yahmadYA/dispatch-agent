@@ -9,7 +9,10 @@
     <link rel="stylesheet" href="css/styles.css">
 </head>
 <body>
-<section class="signin" id="signIn" aria-labelledby="signInTitle">
+<div class="boot" id="bootScreen" role="status">Signing you in&hellip;</div>
+<noscript><p style="padding:24px">This app needs JavaScript.</p></noscript>
+
+<section class="signin" id="signIn" aria-labelledby="signInTitle" hidden>
     <div class="signin-card">
         <div class="brand">
             <span class="brand-mark" aria-hidden="true">
@@ -23,7 +26,7 @@
         <div class="signin-error" id="signInError" role="alert" hidden></div>
         <div class="signin-buttons" id="signInButtons">
             <button class="provider-btn" type="button" id="signInGoogle"><span class="g-ring" aria-hidden="true"></span>Continue with Google</button>
-            <button class="provider-btn" type="button" id="signInMicrosoft"><span class="ms-squares" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Continue with Microsoft</button>
+            <button class="provider-btn" type="button" id="signInMicrosoft" hidden><span class="ms-squares" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Continue with Microsoft</button>
         </div>
         <div class="signin-setup" id="signInSetup" hidden></div>
         <p class="signin-fine">We save your name, your email address and the service requests you submit. Support staff can see

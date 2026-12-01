@@ -16,11 +16,13 @@
 
     const $ = (id) => document.getElementById(id);
     const signInScreen = $("signIn");
+    const bootScreen = $("bootScreen");
     const appRoot = $("appRoot");
 
     // ------------------------------------------------------------------ sign-in screen
 
     function showSignIn(message) {
+        bootScreen.hidden = true;
         appRoot.hidden = true;
         signInScreen.hidden = false;
         document.title = "Sign in - Field Service Dispatch";
@@ -80,6 +82,7 @@
     }
 
     function showLoadError(e) {
+        bootScreen.hidden = true;
         appRoot.hidden = true;
         signInScreen.hidden = false;
         $("signInButtons").hidden = true;
@@ -95,6 +98,7 @@
     // ------------------------------------------------------------------ the signed-in app
 
     function start(service) {
+        bootScreen.hidden = true;
         signInScreen.hidden = true;
         appRoot.hidden = false;
         let current = null;

@@ -1096,3 +1096,17 @@ table.data tr.low td { background: #fffaf0; }
     .user-name, .role-tag { display: none; }
     .agent-pill { display: none; }
 }
+
+/* ------------------------------------------------------------------ loading screen (shown until sign-in state is known) */
+
+.boot {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-2);
+    font-size: 16px;
+    background: var(--bg);
+}
+
+.boot[hidden] { display: none; }
